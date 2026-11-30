@@ -6,6 +6,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # the k8s.io modules share go.sum and are released together, and
+      # controller-runtime pins the same k8s.io minor
+      kubernetes:
+        patterns:
+          - k8s.io/*
+          - sigs.k8s.io/*
 
   - package-ecosystem: docker
     directory: /
