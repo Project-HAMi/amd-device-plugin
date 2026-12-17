@@ -19,10 +19,10 @@ RUN dnf install -y 'dnf-command(config-manager)' && \
     rpm --import https://www.centos.org/keys/RPM-GPG-KEY-CentOS-Official && \
     dnf install git pkgconfig gcc gcc-c++ make glibc-devel binutils libdrm-devel wget tar gzip -y && \
     dnf clean all
-RUN wget https://golang.org/dl/go1.27.4.linux-amd64.tar.gz && \
-    echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  go1.27.4.linux-amd64.tar.gz" | sha256sum -c - && \
-    tar -C /usr/local -xzf go1.27.4.linux-amd64.tar.gz && \
-    rm go1.27.4.linux-amd64.tar.gz
+RUN wget https://golang.org/dl/go1.27.5.linux-amd64.tar.gz && \
+    echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  go1.27.5.linux-amd64.tar.gz" | sha256sum -c - && \
+    tar -C /usr/local -xzf go1.27.5.linux-amd64.tar.gz && \
+    rm go1.27.5.linux-amd64.tar.gz
 ENV PATH="/usr/local/go/bin:${PATH}"
 ENV GOPATH="/go"
 RUN mkdir -p /go/src/github.com/Project-HAMi/amd-device-plugin
