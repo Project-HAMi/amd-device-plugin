@@ -18,13 +18,15 @@ On RDNA (gfx10 and later) the CU mask is applied per WGP, a pair of CUs, and a m
 
 A request without `amd.com/gpucores` gets all of the GPU's CUs, so the HAMi scheduler books the whole card's compute for it: a pod that sets only `amd.com/gpumem` takes the full CU range and the next such pod waits until it ends. Set `amd.com/gpucores` on every pod that should share a GPU.
 
+A whole GPU takes every CU and needs no mask: `HSA_CU_MASK` is set only for the sliced GPUs of a container, so a whole-GPU pod runs on all of its CUs without one. Its CUs are still recorded in `hami.io/amd-cu-allocated`, so the next pod never sees them as free.
+
 Init containers that run to completion get their own CUs, and the app containers may reuse them, since they start only after the init containers exit. Once the init containers have succeeded, other pods can take the CUs only they used, as the HAMi scheduler stops counting them too. The pod records all of its CUs in `hami.io/amd-cu-allocated` and those of its app and sidecar containers in `hami.io/amd-cu-allocated-steady`. A sidecar (an init container with `restartPolicy: Always`) keeps running, so its CUs are never reused.
 
 The mask is cooperative. The hook pins `HSA_CU_MASK` to the pod spec so the process cannot widen it, but a process that re-executes itself without the hook runs outside the slice.
 
 ### Compute sharing
 
-With `devices.amd.computeSharing: true` in the HAMi chart, the scheduler gives a container that requests `amd.com/gpumem` but no `amd.com/gpucores` no CUs of its own. The plugin then sets no `HSA_CU_MASK` for that GPU and holds no CUs for it, so the container runs on every CU of the GPU and the hardware schedules its work next to the other pods there, also on the CUs of pods that requested cores. Pods with `amd.com/gpucores` keep their own CUs, and a whole GPU still masks all of them. VRAM limits work as before.
+With `devices.amd.computeSharing: true` in the HAMi chart, the scheduler gives a container that requests `amd.com/gpumem` but no `amd.com/gpucores` no CUs of its own. The plugin then sets no `HSA_CU_MASK` for that GPU and holds no CUs for it, so the container runs on every CU of the GPU and the hardware schedules its work next to the other pods there, also on the CUs of pods that requested cores. Pods with `amd.com/gpucores` keep their own CUs; a whole GPU gets no mask either, since it already owns every CU. VRAM limits work as before.
 
 ## Memory
 

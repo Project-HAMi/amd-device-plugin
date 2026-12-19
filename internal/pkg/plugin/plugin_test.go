@@ -249,14 +249,16 @@ func TestListerSplitCount(t *testing.T) {
 }
 
 // A whole-GPU request owns the card, so Allocate needs no node lock and
-// persists no CU occupancy; a slice still requires the scheduler's lock.
+// persists no CU occupancy, and it gets no HSA_CU_MASK: it runs on all of its
+// CUs without one. A slice still requires the scheduler's lock.
 func TestAllocateWholeGPUSkipsCUCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name, request string
 		wantErr       bool
+		wantMask      string
 	}{
-		{"scheduler whole gpu", "uuid-a,AMDGPU,16304,32:;", false},
-		{"core slice", "uuid-a,AMDGPU,4096,16:;", true},
+		{"scheduler whole gpu", "uuid-a,AMDGPU,16304,32:;", false, ""},
+		{"core slice", "uuid-a,AMDGPU,4096,16:;", true, ""},
 	} {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Annotations: map[string]string{
@@ -290,6 +292,11 @@ func TestAllocateWholeGPUSkipsCUCommit(t *testing.T) {
 		// A whole GPU loads no hook, so it must not need one on the node.
 		if err == nil && len(resp.ContainerResponses[0].Mounts) != 0 {
 			t.Errorf("%s: whole-GPU allocation mounts %v", tc.name, resp.ContainerResponses[0].Mounts)
+		}
+		if err == nil {
+			if mask, set := resp.ContainerResponses[0].Envs["HSA_CU_MASK"]; set || mask != tc.wantMask {
+				t.Errorf("%s: HSA_CU_MASK = %q (set %v), want %q", tc.name, mask, set, tc.wantMask)
+			}
 		}
 		got, getErr := cs.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
 		if getErr != nil {
@@ -328,8 +335,8 @@ func TestAllocateWithoutHAMiTrackedPod(t *testing.T) {
 	if got := len(resp.ContainerResponses); got != 1 {
 		t.Fatalf("ContainerResponses = %d, want 1", got)
 	}
-	if _, maskSet := resp.ContainerResponses[0].Envs["HSA_CU_MASK"]; !maskSet {
-		t.Error("whole-GPU fallback must still set HSA_CU_MASK")
+	if mask, maskSet := resp.ContainerResponses[0].Envs["HSA_CU_MASK"]; maskSet {
+		t.Errorf("whole-GPU fallback sets HSA_CU_MASK = %q, want none", mask)
 	}
 	if got := resp.ContainerResponses[0].Envs["ROCR_VISIBLE_DEVICES"]; got != "GPU-1" {
 		t.Errorf("ROCR_VISIBLE_DEVICES = %q, want GPU-1", got)
@@ -769,19 +776,24 @@ func TestDevicesForResource(t *testing.T) {
 }
 
 // ROCr renumbers devices in ROCR_VISIBLE_DEVICES order and HSA_CU_MASK
-// indexes the renumbered list, so both must follow the request order.
+// indexes the renumbered list, so both must follow the request order. A whole
+// GPU takes no entry, so the mask of the sliced GPU keeps its own index, and
+// the whole GPU still records every CU it holds.
 func TestAllocateMultiGPUMaskOrder(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Annotations: map[string]string{
 			utils.BindTimeAnnotations:     "1",
 			utils.AssignedNodeAnnotations: "n",
 			utils.DeviceBindPhase:         utils.DeviceBindAllocating,
-			utils.DeviceToAllocate:        "uuid-b,AMDGPU,512,2:uuid-a,AMDGPU,16304,64:;",
+			utils.DeviceToAllocate:        "uuid-b,AMDGPU,512,2:uuid-a,AMDGPU,8192,32:;",
 		}},
 		Spec:   corev1.PodSpec{NodeName: "n", Containers: []corev1.Container{{Name: "c"}}},
 		Status: corev1.PodStatus{Phase: corev1.PodPending},
 	}
-	cs := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n"}}, pod)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n", Annotations: map[string]string{
+		utils.NodeLockKey: time.Now().Format(time.RFC3339) + ",ns,p",
+	}}}
+	cs := fake.NewSimpleClientset(node, pod)
 	old := utils.KubeClient
 	t.Cleanup(func() { utils.KubeClient = old })
 	utils.KubeClient = cs
@@ -808,12 +820,19 @@ func TestAllocateMultiGPUMaskOrder(t *testing.T) {
 	envs := resp.ContainerResponses[0].Envs
 	for k, want := range map[string]string{
 		"ROCR_VISIBLE_DEVICES": "GPU-b,GPU-a",
-		"HSA_CU_MASK":          "0:0-1;1:0-63",
+		"HSA_CU_MASK":          "1:0-31",
 		"HIP_VISIBLE_DEVICES":  "0,1",
 	} {
 		if envs[k] != want {
 			t.Errorf("%s = %q, want %q", k, envs[k], want)
 		}
+	}
+	got, err := cs.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"uuid-a":"0-31","uuid-b":"0-1"}`; got.Annotations[utils.CuAllocation] != want {
+		t.Errorf("%s = %q, want %q", utils.CuAllocation, got.Annotations[utils.CuAllocation], want)
 	}
 }
 

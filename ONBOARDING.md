@@ -18,7 +18,7 @@ A short guide for someone who opens the repo for the first time. For what was te
 2. **Scheduler (HAMi).** Reads the node annotation, picks node and GPUs, writes `hami.io/amd-devices-to-allocate` and `hami.io/amd-devices-allocated` on the pod. One slot per container, init containers first, then app containers; the plugin maps a slot back to its container (`GetNextDeviceRequest`).
 3. **Bind (HAMi).** Takes the node lock (`hami.io/mutex.lock`) and sets `hami.io/bind-phase=allocating`.
 4. **Kubelet** calls this plugin's `Allocate`.
-5. **Plugin `Allocate`** (`internal/pkg/plugin/plugin.go`) finds the pod, turns the allocation into devices (`/dev/kfd`, `/dev/dri/*`, or CDI names), `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and `HSA_CU_MASK`. For slices it adds `HIP_DEVICE_MEMORY_LIMIT_<i>`, `LD_AUDIT` and a read-only mount of the hook, records the CU bits in `hami.io/amd-cu-allocated` and starts the dmem cap. It then sets `bind-phase=success` and releases the lock (on error: `failed`).
+5. **Plugin `Allocate`** (`internal/pkg/plugin/plugin.go`) finds the pod, turns the allocation into devices (`/dev/kfd`, `/dev/dri/*`, or CDI names), `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` and, for each sliced GPU, `HSA_CU_MASK`. For slices it adds `HIP_DEVICE_MEMORY_LIMIT_<i>`, `LD_AUDIT` and a read-only mount of the hook, records the CU bits in `hami.io/amd-cu-allocated` and starts the dmem cap. A whole GPU takes every CU and gets no `HSA_CU_MASK` entry. It then sets `bind-phase=success` and releases the lock (on error: `failed`).
 6. If no HAMi-tracked pod is pending (a pod that HAMi did not schedule), it serves kubelet's ids as whole GPUs.
 
 Every 30 s the plugin re-publishes the node annotation; every `-pulse` seconds it re-sends device health to kubelet.
@@ -28,7 +28,7 @@ Every 30 s the plugin re-publishes the node annotation; every `-pulse` seconds i
 | Resource | Meaning | Enforced by |
 |---|---|---|
 | `amd.com/gpu` | Number of GPUs. Kubelet sees one device per share: allocatable is GPUs x share count (10, or 2 on gfx12). | HAMi `Fit`, then this plugin |
-| `amd.com/gpucores` | Percent of each GPU's CUs, 1 to 100. Omitted means 100. | HAMi books it, plugin sets `HSA_CU_MASK` |
+| `amd.com/gpucores` | Percent of each GPU's CUs, 1 to 100. Omitted means 100, the whole GPU. | HAMi books it, plugin sets `HSA_CU_MASK` for a slice |
 | `amd.com/gpumem` | VRAM per GPU in MiB. Omitted means all of it. | HAMi books it, hook and dmem cap enforce it |
 | `amd.com/gpumem-percentage` | Share of the GPU's memory, 0 to 100 (HAMi side). | HAMi turns it into MiB |
 
