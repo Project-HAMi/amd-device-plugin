@@ -162,10 +162,26 @@ func (c *Collector) collectHost(ch chan<- prometheus.Metric, devices map[string]
 		emit(hostMemoryTotalDesc, "mem_info_vram_total", 1, false)
 		emit(hostUtilDesc, "gpu_busy_percent", 1, false)
 		// hwmon reports millidegrees and microwatts, and a card may lack either sensor.
+		// Instinct cards such as MI300X omit edge temp1_input and power1_average,
+		// exposing junction temp2_input (or mem temp3_input) and power1_input instead.
 		if hw, _ := filepath.Glob(filepath.Join(dir, "hwmon", "hwmon*")); len(hw) > 0 {
-			rel := func(f string) string { r, _ := filepath.Rel(dir, filepath.Join(hw[0], f)); return r }
-			emit(hostTempDesc, rel("temp1_input"), 1e-3, true)
-			emit(hostPowerDesc, rel("power1_average"), 1e-6, true)
+			emitFirst := func(desc *prometheus.Desc, scale float64, names ...string) {
+				for _, name := range names {
+					f, _ := filepath.Rel(dir, filepath.Join(hw[0], name))
+					v, err := readNumber(filepath.Join(dir, f))
+					if err != nil {
+						if os.IsNotExist(err) {
+							continue
+						}
+						failed = append(failed, fmt.Sprintf("%s %s: %v", bdf, f, err))
+						return
+					}
+					ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, v*scale, append([]string{}, labels...)...)
+					return
+				}
+			}
+			emitFirst(hostTempDesc, 1e-3, "temp1_input", "temp2_input", "temp3_input")
+			emitFirst(hostPowerDesc, 1e-6, "power1_average", "power1_input")
 		}
 	}
 	if len(failed) > 0 {

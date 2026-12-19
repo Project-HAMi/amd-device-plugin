@@ -263,6 +263,61 @@ func containerMemoryLimits(t *testing.T, c *Collector, wantUsed map[string]float
 	return limits
 }
 
+func TestCollectInstinctHwmonFallback(t *testing.T) {
+	c := fixture(t)
+	hws, err := filepath.Glob(filepath.Join(c.DRMRoot, "card1", "device", "hwmon", "hwmon*"))
+	require.NoError(t, err)
+	require.Len(t, hws, 1)
+	hw := hws[0]
+	require.NoError(t, os.Remove(filepath.Join(hw, "temp1_input")))
+	require.NoError(t, os.Remove(filepath.Join(hw, "power1_average")))
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "temp2_input"), []byte("38000\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "power1_input"), []byte("138000000\n"), 0o644))
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "hami_host_gpu_temperature_celsius", "hami_host_gpu_power_usage_watts", "hami_vgpumonitor_collect_success":
+			require.Len(t, mf.GetMetric(), 1)
+			got[mf.GetName()] = mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	require.InDelta(t, 38.0, got["hami_host_gpu_temperature_celsius"], 0.001)
+	require.InDelta(t, 138.0, got["hami_host_gpu_power_usage_watts"], 0.001)
+	require.InDelta(t, 1.0, got["hami_vgpumonitor_collect_success"], 0.001)
+}
+
+func TestCollectHwmonPrefersPrimarySensors(t *testing.T) {
+	c := fixture(t)
+	hws, err := filepath.Glob(filepath.Join(c.DRMRoot, "card1", "device", "hwmon", "hwmon*"))
+	require.NoError(t, err)
+	require.Len(t, hws, 1)
+	hw := hws[0]
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "temp2_input"), []byte("91000\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "power1_input"), []byte("321000000\n"), 0o644))
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "hami_host_gpu_temperature_celsius", "hami_host_gpu_power_usage_watts":
+			require.Len(t, mf.GetMetric(), 1)
+			got[mf.GetName()] = mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	require.InDelta(t, 42.0, got["hami_host_gpu_temperature_celsius"], 0.001)
+	require.InDelta(t, 11.0, got["hami_host_gpu_power_usage_watts"], 0.001)
+}
+
 func TestCollectWithoutSensorsStillSucceeds(t *testing.T) {
 	c := fixture(t)
 	require.NoError(t, os.RemoveAll(filepath.Join(c.DRMRoot, "card1", "device", "hwmon")))
