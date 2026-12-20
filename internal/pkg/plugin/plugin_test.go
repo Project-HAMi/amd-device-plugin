@@ -255,10 +255,9 @@ func TestAllocateWholeGPUSkipsCUCommit(t *testing.T) {
 	for _, tc := range []struct {
 		name, request string
 		wantErr       bool
-		wantMask      string
 	}{
-		{"scheduler whole gpu", "uuid-a,AMDGPU,16304,32:;", false, ""},
-		{"core slice", "uuid-a,AMDGPU,4096,16:;", true, ""},
+		{"scheduler whole gpu", "uuid-a,AMDGPU,16304,32:;", false},
+		{"core slice", "uuid-a,AMDGPU,4096,16:;", true},
 	} {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Annotations: map[string]string{
@@ -294,8 +293,8 @@ func TestAllocateWholeGPUSkipsCUCommit(t *testing.T) {
 			t.Errorf("%s: whole-GPU allocation mounts %v", tc.name, resp.ContainerResponses[0].Mounts)
 		}
 		if err == nil {
-			if mask, set := resp.ContainerResponses[0].Envs["HSA_CU_MASK"]; set || mask != tc.wantMask {
-				t.Errorf("%s: HSA_CU_MASK = %q (set %v), want %q", tc.name, mask, set, tc.wantMask)
+			if mask, set := resp.ContainerResponses[0].Envs["HSA_CU_MASK"]; set {
+				t.Errorf("%s: whole-GPU allocation sets HSA_CU_MASK = %q, want none", tc.name, mask)
 			}
 		}
 		got, getErr := cs.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
@@ -776,63 +775,76 @@ func TestDevicesForResource(t *testing.T) {
 }
 
 // ROCr renumbers devices in ROCR_VISIBLE_DEVICES order and HSA_CU_MASK
-// indexes the renumbered list, so both must follow the request order. A whole
-// GPU takes no entry, so the mask of the sliced GPU keeps its own index, and
-// the whole GPU still records every CU it holds.
+// indexes the renumbered list, so both must follow the request order. When
+// every GPU of the container is sliced, each gets its own indexed entry; a
+// whole GPU takes no entry, so the mask of the sliced GPU keeps its own index,
+// and the whole GPU still records every CU it holds.
 func TestAllocateMultiGPUMaskOrder(t *testing.T) {
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Annotations: map[string]string{
-			utils.BindTimeAnnotations:     "1",
-			utils.AssignedNodeAnnotations: "n",
-			utils.DeviceBindPhase:         utils.DeviceBindAllocating,
-			utils.DeviceToAllocate:        "uuid-b,AMDGPU,512,2:uuid-a,AMDGPU,8192,32:;",
-		}},
-		Spec:   corev1.PodSpec{NodeName: "n", Containers: []corev1.Container{{Name: "c"}}},
-		Status: corev1.PodStatus{Phase: corev1.PodPending},
-	}
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n", Annotations: map[string]string{
-		utils.NodeLockKey: time.Now().Format(time.RFC3339) + ",ns,p",
-	}}}
-	cs := fake.NewSimpleClientset(node, pod)
-	old := utils.KubeClient
-	t.Cleanup(func() { utils.KubeClient = old })
-	utils.KubeClient = cs
-	t.Setenv(utils.NodeNameEnvName, "n")
-
-	p := &AMDGPUPlugin{
-		AMDGPUs: map[string]map[string]interface{}{
-			"0000:08:00.0": {"card": 1, "renderD": 128},
-			"0000:0a:00.0": {"card": 2, "renderD": 130},
-		},
-		amdSMIUUIDToTopology: map[string]string{"uuid-a": "0000:08:00.0", "uuid-b": "0000:0a:00.0"},
-		amdSMIUUIDToROCrUUID: map[string]string{"uuid-a": "GPU-a", "uuid-b": "GPU-b"},
-		deviceCache: []*utils.DeviceInfo{
-			{ID: "uuid-a", Devcore: 64, Devmem: 16304},
-			{ID: "uuid-b", Devcore: 2, Devmem: 512},
-		},
-	}
-	resp, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{
-		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"0000:0a:00.0#0", "0000:08:00.0#0"}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	envs := resp.ContainerResponses[0].Envs
-	for k, want := range map[string]string{
-		"ROCR_VISIBLE_DEVICES": "GPU-b,GPU-a",
-		"HSA_CU_MASK":          "1:0-31",
-		"HIP_VISIBLE_DEVICES":  "0,1",
+	for _, tc := range []struct {
+		name, request, wantMask string
+		// devcoreB is the CU count of uuid-b: 4 makes the 2 requested CUs a
+		// slice, 2 makes the same request the whole GPU.
+		devcoreB int32
+	}{
+		{"two slices", "uuid-b,AMDGPU,512,2:uuid-a,AMDGPU,8192,32:;", "0:0-1;1:0-31", 4},
+		{"whole gpu and slice", "uuid-b,AMDGPU,512,2:uuid-a,AMDGPU,8192,32:;", "1:0-31", 2},
 	} {
-		if envs[k] != want {
-			t.Errorf("%s = %q, want %q", k, envs[k], want)
-		}
-	}
-	got, err := cs.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := `{"uuid-a":"0-31","uuid-b":"0-1"}`; got.Annotations[utils.CuAllocation] != want {
-		t.Errorf("%s = %q, want %q", utils.CuAllocation, got.Annotations[utils.CuAllocation], want)
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Annotations: map[string]string{
+					utils.BindTimeAnnotations:     "1",
+					utils.AssignedNodeAnnotations: "n",
+					utils.DeviceBindPhase:         utils.DeviceBindAllocating,
+					utils.DeviceToAllocate:        tc.request,
+				}},
+				Spec:   corev1.PodSpec{NodeName: "n", Containers: []corev1.Container{{Name: "c"}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n", Annotations: map[string]string{
+				utils.NodeLockKey: time.Now().Format(time.RFC3339) + ",ns,p",
+			}}}
+			cs := fake.NewSimpleClientset(node, pod)
+			old := utils.KubeClient
+			t.Cleanup(func() { utils.KubeClient = old })
+			utils.KubeClient = cs
+			t.Setenv(utils.NodeNameEnvName, "n")
+
+			p := &AMDGPUPlugin{
+				AMDGPUs: map[string]map[string]interface{}{
+					"0000:08:00.0": {"card": 1, "renderD": 128},
+					"0000:0a:00.0": {"card": 2, "renderD": 130},
+				},
+				amdSMIUUIDToTopology: map[string]string{"uuid-a": "0000:08:00.0", "uuid-b": "0000:0a:00.0"},
+				amdSMIUUIDToROCrUUID: map[string]string{"uuid-a": "GPU-a", "uuid-b": "GPU-b"},
+				deviceCache: []*utils.DeviceInfo{
+					{ID: "uuid-a", Devcore: 64, Devmem: 16304},
+					{ID: "uuid-b", Devcore: tc.devcoreB, Devmem: 512},
+				},
+			}
+			resp, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{
+				ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"0000:0a:00.0#0", "0000:08:00.0#0"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			envs := resp.ContainerResponses[0].Envs
+			for k, want := range map[string]string{
+				"ROCR_VISIBLE_DEVICES": "GPU-b,GPU-a",
+				"HSA_CU_MASK":          tc.wantMask,
+				"HIP_VISIBLE_DEVICES":  "0,1",
+			} {
+				if envs[k] != want {
+					t.Errorf("%s = %q, want %q", k, envs[k], want)
+				}
+			}
+			got, err := cs.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := `{"uuid-a":"0-31","uuid-b":"0-1"}`; got.Annotations[utils.CuAllocation] != want {
+				t.Errorf("%s = %q, want %q", utils.CuAllocation, got.Annotations[utils.CuAllocation], want)
+			}
+		})
 	}
 }
 
