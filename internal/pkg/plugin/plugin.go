@@ -1032,11 +1032,10 @@ func (p *AMDGPUPlugin) deviceDataFromAllocationUUID(uuid string) (map[string]int
 		}
 		return nil, fmt.Errorf("ROCr UUID %q resolves to unavailable topology key %q", uuid, topoKey)
 	}
-	// kubelet split ids are "<bdf>#<slot>"; resolve the bare BDF directly.
-	if bdf := strings.SplitN(uuid, "#", 2)[0]; bdf != uuid {
-		if d, found := gpus[bdf]; found {
-			return d, nil
-		}
+	// kubelet ids are "<key>#<slot>", or "<key>#<type>" for a hard partition,
+	// whose suffix is already stripped here; resolve the bare key directly.
+	if d, found := gpus[strings.SplitN(uuid, "#", 2)[0]]; found {
+		return d, nil
 	}
 	if key := p.topologyKeyOfSlot(parseAMDGPUIndex(uuid)); key != "" {
 		if d, found := gpus[key]; found {
@@ -1089,10 +1088,8 @@ func (p *AMDGPUPlugin) rocrUUIDFromAllocationUUID(uuid string) (string, error) {
 	if rocrUUID, ok := toROCr[uuid]; ok {
 		return rocrUUID, nil
 	}
-	if bdf := strings.SplitN(uuid, "#", 2)[0]; bdf != uuid {
-		if rocrUUID, ok := bdfToROCr[bdf]; ok {
-			return rocrUUID, nil
-		}
+	if rocrUUID, ok := bdfToROCr[strings.SplitN(uuid, "#", 2)[0]]; ok {
+		return rocrUUID, nil
 	}
 	if key := p.topologyKeyOfSlot(parseAMDGPUIndex(uuid)); key != "" {
 		if rocrUUID, ok := bdfToROCr[key]; ok {
@@ -1682,12 +1679,17 @@ func computeQueues(topoNodesDir string, nodeId int) (int64, bool) {
 }
 
 // lookupDevice finds the registered device for an AMD SMI UUID or a kubelet
-// split id ("<bdf>#<slot>"), which only matches the registered pciBDF.
+// split id ("<bdf>#<slot>"), which only matches the registered pciBDF. An XCP
+// partition ("amdgpu_xcp_<n>#<type>") is registered under its ROCr UUID.
 func (p *AMDGPUPlugin) lookupDevice(uuid string) *utils.DeviceInfo {
+	bdf := strings.SplitN(uuid, "#", 2)[0]
 	p.mu.RLock()
 	cache := p.deviceCache
+	if strings.HasPrefix(bdf, "amdgpu_xcp_") {
+		uuid = p.bdfToROCrUUID[bdf]
+		bdf = uuid
+	}
 	p.mu.RUnlock()
-	bdf := strings.SplitN(uuid, "#", 2)[0]
 	for _, d := range cache {
 		if d == nil {
 			continue
