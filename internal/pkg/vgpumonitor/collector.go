@@ -237,6 +237,11 @@ func (c *Collector) collectContainers(ch chan<- prometheus.Metric, devices map[s
 		}
 		bdf := parts[1]
 		infos := devices[bdf]
+		// The kernel lists every GPU of the node in every cgroup. Unused, it is
+		// worth a series only when the container was given it.
+		if u.Used == 0 && !holdsAny(o.allocation, infos) {
+			continue
+		}
 		if len(infos) == 0 {
 			unknown = append(unknown, bdf)
 			continue
@@ -280,6 +285,17 @@ func (c *Collector) collectContainers(ch chan<- prometheus.Metric, devices map[s
 		return fmt.Errorf("containers hold memory on unregistered devices: %s", strings.Join(unknown, ", "))
 	}
 	return nil
+}
+
+// holdsAny reports whether allocation includes one of infos. Without an
+// allocation, as for a pod HAMi did not schedule, any registered GPU may be it.
+func holdsAny(allocation utils.ContainerDevices, infos []*utils.DeviceInfo) bool {
+	if len(allocation) == 0 {
+		return len(infos) > 0
+	}
+	return slices.ContainsFunc(infos, func(i *utils.DeviceInfo) bool {
+		return slices.ContainsFunc(allocation, func(d utils.ContainerDevice) bool { return d.UUID == i.ID })
+	})
 }
 
 // requestsAMD reports whether the container asks for any amd.com resource, which

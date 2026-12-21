@@ -352,6 +352,27 @@ func TestCollectNamesTheHeldPartition(t *testing.T) {
 	}
 }
 
+// dmem lists every GPU of the node in every container's cgroup.
+func TestCollectSkipsGPUsTheContainerDoesNotHold(t *testing.T) {
+	c := fixture(t)
+	scope := filepath.Join(c.CgroupRoot, "kubepods.slice", "kubepods-besteffort.slice",
+		"kubepods-besteffort-pod76ee6770_1f4c_436c_9d68_2c6d515ad8f7.slice", "cri-containerd-abc123.scope")
+	writeFile(t, filepath.Join(scope, "dmem.current"), region+" 0\ndrm/0000:0e:00.0/vram 0\n")
+	writeFile(t, filepath.Join(scope, "dmem.max"), region+" max\ndrm/0000:0e:00.0/vram max\n")
+	pods, _ := c.Pods()
+	pods[0].Annotations = map[string]string{utils.DeviceAllocation: testUUID + ",AMDGPU,2048,10:;;"}
+
+	// The iGPU is not registered, but nothing uses it either.
+	require.Equal(t, 1.0, successOf(t, c))
+	require.Equal(t, map[string]float64{testUUID: 2048 << 20}, limitsByUUID(t, c))
+
+	node, _ := c.Node()
+	node.Annotations["hami.io/node-amd-register"] = `[` +
+		`{"id":"` + testUUID + `","index":1,"type":"AMD","custominfo":{"pciBDF":"` + testBDF + `"}},` +
+		`{"id":"other","index":2,"type":"AMD","custominfo":{"pciBDF":"0000:0e:00.0"}}]`
+	require.Equal(t, map[string]float64{testUUID: 2048 << 20}, limitsByUUID(t, c))
+}
+
 // limitsByUUID maps the device_uuid of every container limit series to its value.
 func limitsByUUID(t *testing.T, c *Collector) map[string]float64 {
 	t.Helper()
