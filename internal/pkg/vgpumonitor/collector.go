@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,8 +107,9 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(collectSuccessDesc, prometheus.GaugeValue, success, c.NodeName)
 }
 
-// registeredDevices maps a PCI address to the device the plugin registered.
-func (c *Collector) registeredDevices() (map[string]*utils.DeviceInfo, error) {
+// registeredDevices maps a PCI address to the devices the plugin registered
+// there: the GPU, or each of its partitions.
+func (c *Collector) registeredDevices() (map[string][]*utils.DeviceInfo, error) {
 	node, err := c.Node()
 	if err != nil {
 		return nil, err
@@ -120,16 +122,16 @@ func (c *Collector) registeredDevices() (map[string]*utils.DeviceInfo, error) {
 	if err := json.Unmarshal([]byte(raw), &infos); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", registerAnnosKey, err)
 	}
-	byBDF := make(map[string]*utils.DeviceInfo, len(infos))
+	byBDF := make(map[string][]*utils.DeviceInfo, len(infos))
 	for _, info := range infos {
 		if bdf, ok := info.CustomInfo["pciBDF"].(string); ok {
-			byBDF[bdf] = info
+			byBDF[bdf] = append(byBDF[bdf], info)
 		}
 	}
 	return byBDF, nil
 }
 
-func (c *Collector) collectHost(ch chan<- prometheus.Metric, devices map[string]*utils.DeviceInfo) error {
+func (c *Collector) collectHost(ch chan<- prometheus.Metric, devices map[string][]*utils.DeviceInfo) error {
 	cards, err := filepath.Glob(filepath.Join(c.DRMRoot, "card*", "device"))
 	if err != nil {
 		return err
@@ -141,11 +143,12 @@ func (c *Collector) collectHost(ch chan<- prometheus.Metric, devices map[string]
 			continue
 		}
 		bdf := ueventValue(string(uevent), "PCI_SLOT_NAME")
-		info, ok := devices[bdf]
-		if !ok {
+		infos := devices[bdf]
+		if len(infos) == 0 {
 			// An unregistered card, such as an iGPU the plugin does not share.
 			continue
 		}
+		info := infos[0]
 		labels := []string{c.NodeName, strconv.Itoa(int(info.Index)), info.ID, info.Type}
 		emit := func(desc *prometheus.Desc, file string, scale float64, optional bool) {
 			v, err := readNumber(filepath.Join(dir, file))
@@ -174,7 +177,7 @@ func (c *Collector) collectHost(ch chan<- prometheus.Metric, devices map[string]
 	return nil
 }
 
-func (c *Collector) collectContainers(ch chan<- prometheus.Metric, devices map[string]*utils.DeviceInfo) error {
+func (c *Collector) collectContainers(ch chan<- prometheus.Metric, devices map[string][]*utils.DeviceInfo) error {
 	pods, err := c.Pods()
 	if err != nil {
 		return err
@@ -233,10 +236,24 @@ func (c *Collector) collectContainers(ch chan<- prometheus.Metric, devices map[s
 			continue
 		}
 		bdf := parts[1]
-		info, ok := devices[bdf]
-		if !ok {
+		infos := devices[bdf]
+		if len(infos) == 0 {
 			unknown = append(unknown, bdf)
 			continue
+		}
+		// The partitions of a GPU share its region: name the one the container
+		// holds and add up the memory when it holds several.
+		info := infos[0]
+		var allocated float64
+		for _, d := range o.allocation {
+			i := slices.IndexFunc(infos, func(i *utils.DeviceInfo) bool { return i.ID == d.UUID })
+			if i < 0 {
+				continue
+			}
+			if allocated == 0 {
+				info = infos[i]
+			}
+			allocated += float64(d.Usedmem) * mib
 		}
 		idx := next[u.ContainerID]
 		next[u.ContainerID]++
@@ -247,12 +264,7 @@ func (c *Collector) collectContainers(ch chan<- prometheus.Metric, devices map[s
 		// the shared pod cap. Allocation slots list init containers first.
 		limit := float64(u.Limit)
 		if limit == 0 {
-			for _, d := range o.allocation {
-				if d.UUID == info.ID && d.Usedmem > 0 {
-					limit = float64(d.Usedmem) * mib
-					break
-				}
-			}
+			limit = allocated
 		}
 		// Preserve the explicit-MiB fallback for pods without a matching allocation.
 		if limit == 0 {
