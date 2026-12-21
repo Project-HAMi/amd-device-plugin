@@ -1257,6 +1257,21 @@ func TestKubeletDevices(t *testing.T) {
 	}
 }
 
+func TestKubeletDevicesWithoutNUMANode(t *testing.T) {
+	gpus := map[string]map[string]interface{}{
+		"a": {"numaNode": -1, "nodeId": 1, "computePartitionType": "", "memoryPartitionType": ""},
+	}
+	devs := (&AMDGPUPlugin{operatingMode: "cu"}).kubeletDevices(gpus, true, "gpu")
+	if len(devs) == 0 {
+		t.Fatal("no devices listed")
+	}
+	for _, d := range devs {
+		if d.Topology != nil {
+			t.Fatalf("%s has topology %v, want none for NUMA node -1", d.ID, d.Topology)
+		}
+	}
+}
+
 // A GPU whose partition cannot change (an SR-IOV VF) groups with the plain
 // "gpu" resource, so the mixed naming strategy still lists its devices.
 func TestKubeletDevicesFixedPartition(t *testing.T) {
