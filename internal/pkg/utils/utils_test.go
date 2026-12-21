@@ -18,6 +18,7 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -84,6 +85,24 @@ func TestPodAllocationTrySuccess(t *testing.T) {
 		if got := nodeLock(t, cs) == ""; got != tc.released {
 			t.Errorf("%s: released = %v, want %v", tc.name, got, tc.released)
 		}
+	}
+}
+
+// One failed pod read must not leave the node locked.
+func TestPodAllocationTrySuccessRetriesThePodRead(t *testing.T) {
+	pod := testPod(";")
+	cs := setup(t, lockedNode("p"), pod)
+	failed := false
+	cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failed {
+			return false, nil, nil
+		}
+		failed = true
+		return true, nil, errors.New("etcdserver: request timed out")
+	})
+	PodAllocationTrySuccess("n", "lock", pod)
+	if l := nodeLock(t, cs); l != "" {
+		t.Errorf("node lock %q kept after one failed pod read", l)
 	}
 }
 
