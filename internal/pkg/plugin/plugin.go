@@ -1887,6 +1887,12 @@ func (p *AMDGPUPlugin) parseCuAllocation(annotations map[string]string, key stri
 		if uuid == "" {
 			return nil, fmt.Errorf("empty device uuid key in %s", key)
 		}
+		if p.lookupDevice(uuid) == nil && !p.mayAliasRegistered(uuid) {
+			// The GPU left the node or cannot be read. Nothing can be placed on
+			// it, so its CUs must not fail every Allocate on the other GPUs.
+			glog.Warningf("ignoring the CUs held on GPU %s: it is not registered", uuid)
+			continue
+		}
 		totalCUs, err := p.getDeviceTotalCUs(uuid)
 		if err != nil {
 			return nil, fmt.Errorf("device %q total CU lookup failed: %w", uuid, err)
@@ -1898,6 +1904,13 @@ func (p *AMDGPUPlugin) parseCuAllocation(annotations map[string]string, key stri
 		out[uuid] = alloc
 	}
 	return out, nil
+}
+
+// mayAliasRegistered reports whether an unknown device id can name CUs of a
+// registered GPU, left by another operating mode: "<uuid>#<type>" ids, or an
+// XCP partition's ROCr UUID while its parent is registered whole.
+func (p *AMDGPUPlugin) mayAliasRegistered(uuid string) bool {
+	return strings.Contains(uuid, "#") || (p.operatingMode != "partition" && strings.HasPrefix(uuid, "GPU-"))
 }
 
 // AMDGPULister connects this plugin to the device plugin Manager: the
