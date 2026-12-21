@@ -270,10 +270,21 @@ func withoutExcluded(gpus map[string]map[string]interface{}, ids []string) map[s
 	if len(ids) == 0 {
 		return gpus
 	}
+	named := func(key string) bool {
+		card, _ := gpus[key]["card"].(int)
+		return slices.Contains(ids, strings.ToLower(key)) || slices.Contains(ids, fmt.Sprintf("card%d", card))
+	}
+	// XCP partitions carry the devID of the GPU they are part of.
+	parents := map[any]bool{}
+	for key, data := range gpus {
+		if devID := data["devID"]; devID != nil && !strings.HasPrefix(key, "amdgpu_xcp_") && named(key) {
+			parents[devID] = true
+		}
+	}
 	kept := make(map[string]map[string]interface{}, len(gpus))
 	for key, data := range gpus {
 		card, _ := data["card"].(int)
-		if slices.Contains(ids, strings.ToLower(key)) || slices.Contains(ids, fmt.Sprintf("card%d", card)) {
+		if named(key) || parents[data["devID"]] {
 			glog.Infof("GPU %s (card%d) is excluded and not registered", key, card)
 			continue
 		}
