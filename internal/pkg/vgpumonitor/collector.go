@@ -57,7 +57,7 @@ var (
 	// The NVIDIA monitor has no total, its dashboards read it from DCGM; AMD has no other source.
 	hostMemoryTotalDesc = prometheus.NewDesc("hami_host_gpu_memory_total_bytes", "GPU device memory capacity in bytes", hostLabels, nil)
 	hostUtilDesc        = prometheus.NewDesc("hami_host_gpu_utilization_ratio", "GPU core utilization ratio (0-100)", hostLabels, nil)
-	hostTempDesc        = prometheus.NewDesc("hami_host_gpu_temperature_celsius", "GPU temperature in degrees Celsius", hostLabels, nil)
+	hostTempDesc        = prometheus.NewDesc("hami_host_gpu_temperature_celsius", "GPU temperature in degrees Celsius (edge, or junction on Instinct cards)", hostLabels, nil)
 	hostPowerDesc       = prometheus.NewDesc("hami_host_gpu_power_usage_watts", "GPU power draw in watts", hostLabels, nil)
 
 	ctrLabels         = []string{"namespace", "pod", "container", "vdevice_index", "device_uuid"}
@@ -162,26 +162,25 @@ func (c *Collector) collectHost(ch chan<- prometheus.Metric, devices map[string]
 		emit(hostMemoryTotalDesc, "mem_info_vram_total", 1, false)
 		emit(hostUtilDesc, "gpu_busy_percent", 1, false)
 		// hwmon reports millidegrees and microwatts, and a card may lack either sensor.
-		// Instinct cards such as MI300X omit edge temp1_input and power1_average,
-		// exposing junction temp2_input (or mem temp3_input) and power1_input instead.
+		// Instinct cards omit edge temp1_input and power1_average, exposing junction
+		// temp2_input and power1_input instead.
 		if hw, _ := filepath.Glob(filepath.Join(dir, "hwmon", "hwmon*")); len(hw) > 0 {
-			emitFirst := func(desc *prometheus.Desc, scale float64, names ...string) {
+			pick := func(names ...string) string {
 				for _, name := range names {
-					f, _ := filepath.Rel(dir, filepath.Join(hw[0], name))
-					v, err := readNumber(filepath.Join(dir, f))
-					if err != nil {
-						if os.IsNotExist(err) {
-							continue
-						}
-						failed = append(failed, fmt.Sprintf("%s %s: %v", bdf, f, err))
-						return
+					p := filepath.Join(hw[0], name)
+					if _, err := os.Stat(p); !os.IsNotExist(err) {
+						r, _ := filepath.Rel(dir, p)
+						return r
 					}
-					ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, v*scale, append([]string{}, labels...)...)
-					return
 				}
+				return ""
 			}
-			emitFirst(hostTempDesc, 1e-3, "temp1_input", "temp2_input", "temp3_input")
-			emitFirst(hostPowerDesc, 1e-6, "power1_average", "power1_input")
+			if f := pick("temp1_input", "temp2_input"); f != "" {
+				emit(hostTempDesc, f, 1e-3, true)
+			}
+			if f := pick("power1_average", "power1_input"); f != "" {
+				emit(hostPowerDesc, f, 1e-6, true)
+			}
 		}
 	}
 	if len(failed) > 0 {
