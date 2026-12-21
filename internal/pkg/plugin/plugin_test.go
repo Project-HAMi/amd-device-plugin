@@ -118,6 +118,26 @@ func TestBuildCUAllocationsRejectsOutOfRangeCU(t *testing.T) {
 	}
 }
 
+// A pod on a GPU that is no longer registered must not block the other GPUs.
+func TestBuildCUAllocationsIgnoresUnregisteredGPU(t *testing.T) {
+	p := &AMDGPUPlugin{operatingMode: "cu", deviceCache: []*utils.DeviceInfo{{ID: "uuid-b", Devcore: 8}}}
+	allocations, err := p.buildCUAllocations([]corev1.Pod{
+		makeCUPod("gone", corev1.PodRunning, `{"uuid-a":"0-3"}`),
+		makeCUPod("live", corev1.PodRunning, `{"uuid-b":"4-5"}`),
+	})
+	if err != nil {
+		t.Fatalf("a pod on an unregistered GPU blocks the node: %v", err)
+	}
+	assertAllocationWord(t, allocations, "uuid-b", 0x30)
+
+	// Ids of another operating mode may name CUs of a registered GPU.
+	for _, id := range []string{"uuid-b#spx", "GPU-466450b96fbde849"} {
+		if _, err := p.buildCUAllocations([]corev1.Pod{makeCUPod("old", corev1.PodRunning, `{"`+id+`":"0-3"}`)}); err == nil {
+			t.Errorf("CUs held under %s were ignored", id)
+		}
+	}
+}
+
 func TestNextAllocationUsesPersistedPodState(t *testing.T) {
 	const (
 		uuid     = "node~gpu0"
