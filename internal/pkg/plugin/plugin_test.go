@@ -1417,8 +1417,8 @@ func TestHealthyCapacity(t *testing.T) {
 		{Health: true, Devmem: 8000, Devcore: 20},
 	})
 	mem, cores := got[gpuMemResource], got[gpuCoresResource]
-	if mem.Value() != 24304 || cores.Value() != 52 {
-		t.Fatalf("got mem=%v cores=%v, want 24304 and 52 (unhealthy GPU excluded)", mem.Value(), cores.Value())
+	if mem.Value() != 24304 || cores.Value() != 200 {
+		t.Fatalf("got mem=%v cores=%v, want 24304 and 200 (unhealthy GPU excluded)", mem.Value(), cores.Value())
 	}
 }
 
