@@ -1380,6 +1380,7 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 					// namespace/name/UID to resolve a cgroup path from.
 					podNamespace, podName, podUID, qos := current.Namespace, current.Name, string(current.UID), current.Status.QOSClass
 					for _, d := range devreq {
+						d.Usedmem = podMemory(current, d)
 						go p.applyDmemCap(podNamespace, podName, podUID, qos, d)
 					}
 				}
@@ -1449,6 +1450,34 @@ func (p *AMDGPUPlugin) applyDmemCap(podNamespace, podName, podUID string, qos co
 		return
 	}
 	glog.Infof("dmem: capped %s at %d bytes on pod %s/%s (%s)", region, limitBytes, podNamespace, podName, podCgroup)
+}
+
+// podMemory is the most memory (MiB) the containers of pod may hold on d's GPU
+// at once. The dmem cap sits on the pod cgroup, which they all share. Regular
+// init containers run one by one, beside the sidecars only.
+func podMemory(pod *corev1.Pod, d utils.ContainerDevice) int32 {
+	devices, err := utils.DecodePodDevices(map[string]string{"amd": utils.DeviceAllocation}, pod.Annotations)
+	if err != nil {
+		glog.Warningf("dmem: decode allocation of pod %s/%s: %v", pod.Namespace, pod.Name, err)
+	}
+	var initPeak, sidecars, apps int32
+	for i, ctr := range devices["amd"] {
+		var mem int32
+		for _, c := range ctr {
+			if c.UUID == d.UUID {
+				mem += c.Usedmem
+			}
+		}
+		switch {
+		case i >= len(pod.Spec.InitContainers):
+			apps += mem
+		case utils.IsSidecarContainer(&pod.Spec.InitContainers[i]):
+			sidecars += mem
+		default:
+			initPeak = max(initPeak, mem)
+		}
+	}
+	return max(d.Usedmem, sidecars+max(initPeak, apps))
 }
 
 func (p *AMDGPUPlugin) cgroupRoot() string {
