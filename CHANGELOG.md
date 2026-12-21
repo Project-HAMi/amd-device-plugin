@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A whole-GPU pod gets no `HSA_CU_MASK` anymore, matching the AMD DRA driver and the HAMi contract: it owns every CU of its GPUs, so a full-range mask only forced ROCr to parse one and made the pod's CUs depend on the count recorded at discovery matching what ROCr enumerates. Only the sliced GPUs of a container keep an indexed mask entry. A pod that takes only whole GPUs writes no `hami.io/amd-cu-allocated` either, since it holds the whole card; a pod that also holds a slice still records the whole GPU's CUs there.
+- Whole-GPU allocations no longer set `HSA_CU_MASK`, leaving indexed mask entries only for sliced GPUs (#309).
 - App containers reuse the CUs of the pod's init containers, and other pods get them once the init containers have succeeded, matching the HAMi scheduler. A pod whose init container took more CUs than its app container was placed by the scheduler and then refused by `Allocate` with `insufficient free CUs` (#266).
 
 ## v0.0.4

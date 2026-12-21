@@ -1271,12 +1271,7 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 				cuList := allocationToIDList(deltaAllocation, totalCUs)
 				// HSA_CU_MASK: GPU_list:CU_list[;GPU_list:CU_list]*.
 				// Use container-local device index as GPU_list and ID_List as CU_list.
-				// A whole GPU takes every CU, so it gets no entry: naming all CUs
-				// masks nothing ROCr would not do anyway, and the CU count the
-				// plugin recorded at discovery, were it short of what ROCr
-				// enumerates, would cut CUs off a pod that owns the GPU. Its CUs
-				// are still recorded in podCuAllocList below, and the sliced GPUs
-				// of the same container keep their own indexed entry.
+				// A whole GPU owns every CU and gets no mask entry, while still recording its CUs below.
 				if !whole {
 					hsaCuSets = append(hsaCuSets, fmt.Sprintf("%d:%s", i, cuList))
 				}
