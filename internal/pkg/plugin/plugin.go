@@ -180,6 +180,8 @@ type AMDGPUPlugin struct {
 	// dropping the GPU until the next discovery.
 	capacityMu   sync.Mutex
 	lastCapacity map[string]amdgpu.DeviceCapacity
+	// capacityFailures counts the failed reads per BDF since the last good one.
+	capacityFailures map[string]int
 	// dmemEnabled additionally caps sliced allocations through the kernel
 	// dmem cgroup controller when available, a hard driver-level VRAM cap
 	// that needs no LD_AUDIT injection (see Project-HAMi/amd-hami-core#6).
@@ -713,7 +715,7 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 			Type:         deviceType,
 			Numa:         numa,
 			Mode:         "",
-			Health:       !unhealthy[key] && !unhealthy[pciBDFByDevID[bdf]],
+			Health:       !unhealthy[key] && !unhealthy[pciBDFByDevID[bdf]] && p.capacityReadable(bdf),
 			DeviceVendor: "amd",
 			CustomInfo:   customInfo,
 		}
@@ -756,6 +758,10 @@ func (p *AMDGPUPlugin) deviceCapacity(bdf string, card int) (amdgpu.DeviceCapaci
 		if !ok {
 			return amdgpu.DeviceCapacity{}, err
 		}
+		if p.capacityFailures == nil {
+			p.capacityFailures = map[string]int{}
+		}
+		p.capacityFailures[bdf]++
 		glog.Warningf("GPU %s: libdrm capacity lookup failed (card%d), using the last value: %v", bdf, card, err)
 		return last, nil
 	}
@@ -763,7 +769,19 @@ func (p *AMDGPUPlugin) deviceCapacity(bdf string, card int) (amdgpu.DeviceCapaci
 		p.lastCapacity = map[string]amdgpu.DeviceCapacity{}
 	}
 	p.lastCapacity[bdf] = capacity
+	delete(p.capacityFailures, bdf)
 	return capacity, nil
+}
+
+// maxCapacityFailures is how many failed reads in a row, one per 30s
+// discovery, still count as the short EACCES that deviceCapacity bridges.
+const maxCapacityFailures = 3
+
+// capacityReadable reports whether the GPU at bdf could be read lately.
+func (p *AMDGPUPlugin) capacityReadable(bdf string) bool {
+	p.capacityMu.Lock()
+	defer p.capacityMu.Unlock()
+	return p.capacityFailures[bdf] < maxCapacityFailures
 }
 
 func marshalNodeDevices(devices []*utils.DeviceInfo) string {

@@ -1263,6 +1263,41 @@ func TestDeviceCapacityReusesTheLastRead(t *testing.T) {
 	}
 }
 
+// A short read failure keeps the GPU healthy, one that stays does not.
+func TestUnreadableGPUTurnsUnhealthy(t *testing.T) {
+	defer func(f func(string) (amdgpu.DeviceCapacity, error)) { getDeviceCapacity = f }(getDeviceCapacity)
+	fail := false
+	getDeviceCapacity = func(string) (amdgpu.DeviceCapacity, error) {
+		if fail {
+			return amdgpu.DeviceCapacity{}, errors.New("open /dev/dri/card1: no such device")
+		}
+		return amdgpu.DeviceCapacity{VRAMMiB: 16304, CUCount: 32}, nil
+	}
+	ids := func(bdfs []string) (map[string]string, error) {
+		out := map[string]string{}
+		for _, bdf := range bdfs {
+			out[bdf] = "uuid-" + bdf
+		}
+		return out, nil
+	}
+	p := NewAMDGPUPlugin(WithSysfsRoot(mi355xRoot), WithAmdSMI(ids, ids, ids),
+		WithAMDSPartitionProfiles(func([]string) (map[string][]amdsmi.PartitionProfile, error) { return nil, nil }))
+	for i, tc := range []struct{ fail, healthy bool }{
+		{false, true}, {true, true}, {true, true}, {true, false}, {true, false}, {false, true},
+	} {
+		fail = tc.fail
+		devices := p.getAPIDevices()
+		if len(devices) != 8 {
+			t.Fatalf("discovery %d registered %d GPUs, want 8", i, len(devices))
+		}
+		for _, d := range devices {
+			if d.Health != tc.healthy {
+				t.Errorf("discovery %d: %s health = %v, want %v", i, d.ID, d.Health, tc.healthy)
+			}
+		}
+	}
+}
+
 func TestHealthyCapacity(t *testing.T) {
 	got := healthyCapacity([]*utils.DeviceInfo{
 		{Health: true, Devmem: 16304, Devcore: 32},
