@@ -118,6 +118,26 @@ func TestBuildCUAllocationsRejectsOutOfRangeCU(t *testing.T) {
 	}
 }
 
+// A pod on a GPU that is no longer registered must not block the other GPUs.
+func TestBuildCUAllocationsIgnoresUnregisteredGPU(t *testing.T) {
+	p := &AMDGPUPlugin{operatingMode: "cu", deviceCache: []*utils.DeviceInfo{{ID: "uuid-b", Devcore: 8}}}
+	allocations, err := p.buildCUAllocations([]corev1.Pod{
+		makeCUPod("gone", corev1.PodRunning, `{"uuid-a":"0-3"}`),
+		makeCUPod("live", corev1.PodRunning, `{"uuid-b":"4-5"}`),
+	})
+	if err != nil {
+		t.Fatalf("a pod on an unregistered GPU blocks the node: %v", err)
+	}
+	assertAllocationWord(t, allocations, "uuid-b", 0x30)
+
+	// Ids of another operating mode may name CUs of a registered GPU.
+	for _, id := range []string{"uuid-b#spx", "GPU-466450b96fbde849"} {
+		if _, err := p.buildCUAllocations([]corev1.Pod{makeCUPod("old", corev1.PodRunning, `{"`+id+`":"0-3"}`)}); err == nil {
+			t.Errorf("CUs held under %s were ignored", id)
+		}
+	}
+}
+
 func TestNextAllocationUsesPersistedPodState(t *testing.T) {
 	const (
 		uuid     = "node~gpu0"
@@ -1038,6 +1058,83 @@ func TestApplyDmemCapPerGPU(t *testing.T) {
 	}
 }
 
+// The dmem cap is on the pod cgroup, so it must cover every container of the pod.
+func TestAllocateCapsDmemAtThePodTotal(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	for _, tc := range []struct {
+		name, allocation string
+		inits            []corev1.Container
+		ctrs, wantMiB    int
+	}{
+		{"two apps", "uuid-a,AMDGPU,4096,10:;uuid-a,AMDGPU,2048,10:;", nil, 2, 6144},
+		{"init larger than app", "uuid-a,AMDGPU,8192,10:;uuid-a,AMDGPU,2048,10:;", []corev1.Container{{Name: "i"}}, 1, 8192},
+		{"sidecar and app", "uuid-a,AMDGPU,1024,10:;uuid-a,AMDGPU,2048,10:;", []corev1.Container{{Name: "s", RestartPolicy: &always}}, 1, 3072},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", UID: "u-1", Annotations: map[string]string{
+					utils.BindTimeAnnotations:     "1",
+					utils.AssignedNodeAnnotations: "n",
+					utils.DeviceBindPhase:         utils.DeviceBindAllocating,
+					utils.DeviceToAllocate:        tc.allocation,
+					utils.DeviceAllocation:        tc.allocation,
+				}},
+				Spec:   corev1.PodSpec{NodeName: "n", InitContainers: tc.inits},
+				Status: corev1.PodStatus{Phase: corev1.PodPending, QOSClass: corev1.PodQOSBestEffort},
+			}
+			for i := range tc.ctrs {
+				pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "c" + strconv.Itoa(i)})
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n", Annotations: map[string]string{
+				utils.NodeLockKey: time.Now().Format(time.RFC3339) + ",ns,p",
+			}}}
+			old := utils.KubeClient
+			t.Cleanup(func() { utils.KubeClient = old })
+			utils.KubeClient = fake.NewSimpleClientset(node, pod)
+			t.Setenv(utils.NodeNameEnvName, "n")
+
+			root := t.TempDir()
+			cgroup := dmem.PodCgroupPath(root, "u-1", corev1.PodQOSBestEffort)
+			if err := os.MkdirAll(cgroup, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for name, body := range map[string]string{"cgroup.controllers": "dmem\n", "dmem.capacity": "drm/0000:08:00.0/vram 17095983104\n"} {
+				if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := &AMDGPUPlugin{
+				dmemEnabled:          true,
+				dmemCgroupRoot:       root,
+				AMDGPUs:              map[string]map[string]interface{}{"0000:08:00.0": {"card": 1, "renderD": 128, "devID": "0000:08:00:0"}},
+				amdSMIUUIDToTopology: map[string]string{"uuid-a": "0000:08:00.0"},
+				amdSMIUUIDToROCrUUID: map[string]string{"uuid-a": "GPU-a"},
+				deviceCache:          []*utils.DeviceInfo{{ID: "uuid-a", Devcore: 64, Devmem: 16304}},
+			}
+			want := "drm/0000:08:00.0/vram " + strconv.Itoa(tc.wantMiB<<20) + "\n"
+			for i := range tc.ctrs + len(tc.inits) {
+				if _, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{
+					ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"0000:08:00.0#0"}}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// The cap is written in the background.
+				var got []byte
+				for range 200 {
+					if got, _ = os.ReadFile(filepath.Join(cgroup, "dmem.max")); string(got) == want {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if string(got) != want {
+					t.Fatalf("dmem.max after container %d = %q, want %q", i, got, want)
+				}
+				_ = os.Remove(filepath.Join(cgroup, "dmem.max"))
+			}
+		})
+	}
+}
+
 // A memory-only slice, as the HAMi scheduler's compute sharing sends it,
 // holds no CUs and gets no HSA_CU_MASK entry: it runs on every CU of its GPU,
 // also when another pod holds them all. A core slice in the same container
@@ -1160,6 +1257,21 @@ func TestKubeletDevices(t *testing.T) {
 	}
 }
 
+func TestKubeletDevicesWithoutNUMANode(t *testing.T) {
+	gpus := map[string]map[string]interface{}{
+		"a": {"numaNode": -1, "nodeId": 1, "computePartitionType": "", "memoryPartitionType": ""},
+	}
+	devs := (&AMDGPUPlugin{operatingMode: "cu"}).kubeletDevices(gpus, true, "gpu")
+	if len(devs) == 0 {
+		t.Fatal("no devices listed")
+	}
+	for _, d := range devs {
+		if d.Topology != nil {
+			t.Fatalf("%s has topology %v, want none for NUMA node -1", d.ID, d.Topology)
+		}
+	}
+}
+
 // A GPU whose partition cannot change (an SR-IOV VF) groups with the plain
 // "gpu" resource, so the mixed naming strategy still lists its devices.
 func TestKubeletDevicesFixedPartition(t *testing.T) {
@@ -1260,6 +1372,41 @@ func TestDeviceCapacityReusesTheLastRead(t *testing.T) {
 	}
 	if _, err := p.deviceCapacity("0000:08:00.0", 3); err == nil {
 		t.Fatal("a GPU never read must still fail")
+	}
+}
+
+// A short read failure keeps the GPU healthy, one that stays does not.
+func TestUnreadableGPUTurnsUnhealthy(t *testing.T) {
+	defer func(f func(string) (amdgpu.DeviceCapacity, error)) { getDeviceCapacity = f }(getDeviceCapacity)
+	fail := false
+	getDeviceCapacity = func(string) (amdgpu.DeviceCapacity, error) {
+		if fail {
+			return amdgpu.DeviceCapacity{}, errors.New("open /dev/dri/card1: no such device")
+		}
+		return amdgpu.DeviceCapacity{VRAMMiB: 16304, CUCount: 32}, nil
+	}
+	ids := func(bdfs []string) (map[string]string, error) {
+		out := map[string]string{}
+		for _, bdf := range bdfs {
+			out[bdf] = "uuid-" + bdf
+		}
+		return out, nil
+	}
+	p := NewAMDGPUPlugin(WithSysfsRoot(mi355xRoot), WithAmdSMI(ids, ids, ids),
+		WithAMDSPartitionProfiles(func([]string) (map[string][]amdsmi.PartitionProfile, error) { return nil, nil }))
+	for i, tc := range []struct{ fail, healthy bool }{
+		{false, true}, {true, true}, {true, true}, {true, false}, {true, false}, {false, true},
+	} {
+		fail = tc.fail
+		devices := p.getAPIDevices()
+		if len(devices) != 8 {
+			t.Fatalf("discovery %d registered %d GPUs, want 8", i, len(devices))
+		}
+		for _, d := range devices {
+			if d.Health != tc.healthy {
+				t.Errorf("discovery %d: %s health = %v, want %v", i, d.ID, d.Health, tc.healthy)
+			}
+		}
 	}
 }
 

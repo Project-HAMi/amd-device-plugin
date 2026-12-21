@@ -29,6 +29,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/Project-HAMi/amd-device-plugin/internal/pkg/utils"
 )
 
 const (
@@ -326,6 +328,67 @@ func TestContainerWithTwoCardsNumbersThemInOrderAndDmemCapWins(t *testing.T) {
 	// Regions sort by PCI address, so 0000:06 is device 0 and 0000:0e is device 1,
 	// and the dmem cap replaces the 4096 MiB the pod asked for.
 	require.Equal(t, map[string]float64{"0/u-06": 200, "1/u-0e": 100}, got)
+}
+
+// The partitions of a GPU share its PCI address, so the allocation tells them apart.
+func TestCollectNamesTheHeldPartition(t *testing.T) {
+	c := fixture(t)
+	node, _ := c.Node()
+	node.Annotations["hami.io/node-amd-register"] = `[` +
+		`{"id":"GPU-p1","index":1,"type":"AMD","custominfo":{"pciBDF":"` + testBDF + `"}},` +
+		`{"id":"GPU-p2","index":2,"type":"AMD","custominfo":{"pciBDF":"` + testBDF + `"}},` +
+		`{"id":"GPU-p3","index":3,"type":"AMD","custominfo":{"pciBDF":"` + testBDF + `"}}]`
+	pods, _ := c.Pods()
+	for allocation, want := range map[string]struct {
+		uuid  string
+		limit float64
+	}{
+		"GPU-p1,AMDGPU,2048,10:;;":                       {"GPU-p1", 2048 << 20},
+		"GPU-p2,AMDGPU,2048,10:;;":                       {"GPU-p2", 2048 << 20},
+		"GPU-p2,AMDGPU,2048,10:GPU-p3,AMDGPU,1024,10:;;": {"GPU-p2", 3072 << 20},
+	} {
+		pods[0].Annotations = map[string]string{utils.DeviceAllocation: allocation}
+		require.Equal(t, map[string]float64{want.uuid: want.limit}, limitsByUUID(t, c), allocation)
+	}
+}
+
+// dmem lists every GPU of the node in every container's cgroup.
+func TestCollectSkipsGPUsTheContainerDoesNotHold(t *testing.T) {
+	c := fixture(t)
+	scope := filepath.Join(c.CgroupRoot, "kubepods.slice", "kubepods-besteffort.slice",
+		"kubepods-besteffort-pod76ee6770_1f4c_436c_9d68_2c6d515ad8f7.slice", "cri-containerd-abc123.scope")
+	writeFile(t, filepath.Join(scope, "dmem.current"), region+" 0\ndrm/0000:0e:00.0/vram 0\n")
+	writeFile(t, filepath.Join(scope, "dmem.max"), region+" max\ndrm/0000:0e:00.0/vram max\n")
+	pods, _ := c.Pods()
+	pods[0].Annotations = map[string]string{utils.DeviceAllocation: testUUID + ",AMDGPU,2048,10:;;"}
+
+	// The iGPU is not registered, but nothing uses it either.
+	require.Equal(t, 1.0, successOf(t, c))
+	require.Equal(t, map[string]float64{testUUID: 2048 << 20}, limitsByUUID(t, c))
+
+	node, _ := c.Node()
+	node.Annotations["hami.io/node-amd-register"] = `[` +
+		`{"id":"` + testUUID + `","index":1,"type":"AMD","custominfo":{"pciBDF":"` + testBDF + `"}},` +
+		`{"id":"other","index":2,"type":"AMD","custominfo":{"pciBDF":"0000:0e:00.0"}}]`
+	require.Equal(t, map[string]float64{testUUID: 2048 << 20}, limitsByUUID(t, c))
+}
+
+// limitsByUUID maps the device_uuid of every container limit series to its value.
+func limitsByUUID(t *testing.T, c *Collector) map[string]float64 {
+	t.Helper()
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	out := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() == "hami_vgpu_memory_limit_bytes" {
+			for _, m := range mf.GetMetric() {
+				out[m.GetLabel()[1].GetValue()] = m.GetGauge().GetValue()
+			}
+		}
+	}
+	return out
 }
 
 func successOf(t *testing.T, c *Collector) float64 {
