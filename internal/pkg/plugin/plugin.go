@@ -66,13 +66,14 @@ const (
 	gpuCoresResource = "amd.com/gpucores"
 )
 
-// healthyCapacity sums the memory (MiB) and compute units of the healthy GPUs.
+// healthyCapacity sums the memory (MiB) and compute of the healthy GPUs. Pods
+// request gpucores in percent of a GPU, so each GPU counts 100.
 func healthyCapacity(devices []*utils.DeviceInfo) corev1.ResourceList {
 	var mem, cores int64
 	for _, d := range devices {
 		if d.Health {
 			mem += int64(d.Devmem)
-			cores += int64(d.Devcore)
+			cores += 100
 		}
 	}
 	return corev1.ResourceList{
