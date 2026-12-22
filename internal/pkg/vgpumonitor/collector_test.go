@@ -105,7 +105,7 @@ hami_host_gpu_memory_total_bytes{device_index="1",device_type="AMD Radeon Graphi
 # HELP hami_host_gpu_power_usage_watts GPU power draw in watts
 # TYPE hami_host_gpu_power_usage_watts gauge
 hami_host_gpu_power_usage_watts{device_index="1",device_type="AMD Radeon Graphics",device_uuid="` + testUUID + `",node="gpu-1"} 11
-# HELP hami_host_gpu_temperature_celsius GPU temperature in degrees Celsius
+# HELP hami_host_gpu_temperature_celsius GPU temperature in degrees Celsius (edge, or junction on Instinct cards)
 # TYPE hami_host_gpu_temperature_celsius gauge
 hami_host_gpu_temperature_celsius{device_index="1",device_type="AMD Radeon Graphics",device_uuid="` + testUUID + `",node="gpu-1"} 42
 # HELP hami_host_gpu_utilization_ratio GPU core utilization ratio (0-100)
@@ -263,6 +263,80 @@ func containerMemoryLimits(t *testing.T, c *Collector, wantUsed map[string]float
 	require.Equal(t, wantUsed, used)
 	require.True(t, successFound, "collection success metric is missing")
 	return limits
+}
+
+func TestCollectInstinctHwmonFallback(t *testing.T) {
+	c := fixture(t)
+	hws, err := filepath.Glob(filepath.Join(c.DRMRoot, "card1", "device", "hwmon", "hwmon*"))
+	require.NoError(t, err)
+	require.Len(t, hws, 1)
+	hw := hws[0]
+	require.NoError(t, os.Remove(filepath.Join(hw, "temp1_input")))
+	require.NoError(t, os.Remove(filepath.Join(hw, "power1_average")))
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "temp2_input"), []byte("38000\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "power1_input"), []byte("138000000\n"), 0o644))
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "hami_host_gpu_temperature_celsius", "hami_host_gpu_power_usage_watts", "hami_vgpumonitor_collect_success":
+			require.Len(t, mf.GetMetric(), 1)
+			got[mf.GetName()] = mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	require.InDelta(t, 38.0, got["hami_host_gpu_temperature_celsius"], 0.001)
+	require.InDelta(t, 138.0, got["hami_host_gpu_power_usage_watts"], 0.001)
+	require.InDelta(t, 1.0, got["hami_vgpumonitor_collect_success"], 0.001)
+}
+
+func TestCollectHwmonPrefersPrimarySensors(t *testing.T) {
+	c := fixture(t)
+	hws, err := filepath.Glob(filepath.Join(c.DRMRoot, "card1", "device", "hwmon", "hwmon*"))
+	require.NoError(t, err)
+	require.Len(t, hws, 1)
+	hw := hws[0]
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "temp2_input"), []byte("91000\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "power1_input"), []byte("321000000\n"), 0o644))
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "hami_host_gpu_temperature_celsius", "hami_host_gpu_power_usage_watts":
+			require.Len(t, mf.GetMetric(), 1)
+			got[mf.GetName()] = mf.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	require.InDelta(t, 42.0, got["hami_host_gpu_temperature_celsius"], 0.001)
+	require.InDelta(t, 11.0, got["hami_host_gpu_power_usage_watts"], 0.001)
+}
+
+func TestCollectHwmonIgnoresTemp3MemorySensor(t *testing.T) {
+	c := fixture(t)
+	hws, err := filepath.Glob(filepath.Join(c.DRMRoot, "card1", "device", "hwmon", "hwmon*"))
+	require.NoError(t, err)
+	require.Len(t, hws, 1)
+	hw := hws[0]
+	require.NoError(t, os.Remove(filepath.Join(hw, "temp1_input")))
+	require.NoError(t, os.WriteFile(filepath.Join(hw, "temp3_input"), []byte("55000\n"), 0o644))
+
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+
+	for _, mf := range mfs {
+		require.NotEqual(t, "hami_host_gpu_temperature_celsius", mf.GetName())
+	}
 }
 
 func TestCollectWithoutSensorsStillSucceeds(t *testing.T) {
