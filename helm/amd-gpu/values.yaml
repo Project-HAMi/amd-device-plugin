@@ -41,7 +41,7 @@ dp:
   # (RDNA4), where more sharers contend for compute queues (see the README),
   # otherwise 10.
   splitCount: 0
-  # Publish the healthy GPUs' memory (amd.com/gpumem) and compute units (amd.com/gpucores) as node capacity.
+  # Publish the healthy GPUs' memory (amd.com/gpumem) and compute (amd.com/gpucores, 100 per GPU) as node capacity.
   reportNodeCapacity: false
   # Multiplies the VRAM each GPU registers. Above 1 oversubscribes through managed memory (host RAM spill).
   deviceMemoryScaling: 1

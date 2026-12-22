@@ -120,7 +120,7 @@ func main() {
 	flag.IntVar(&pulse, "pulse", 0, "time between health check polling in seconds.  Set to 0 to disable.")
 	flag.StringVar(&resourceNamingStrategy, "resource_naming_strategy", "single", "Resource strategy to be used: single or mixed")
 	flag.IntVar(&splitCount, "split_count", 0, "How many workloads may share one GPU (HAMi device Count). 0 picks it per GPU: 2 on gfx12, whose throughput collapses above about 2 sharers, otherwise 10.")
-	flag.BoolVar(&reportNodeCapacity, "report_node_capacity", false, "Publish the healthy GPUs' memory (amd.com/gpumem, MiB) and compute units (amd.com/gpucores) as node capacity and allocatable.")
+	flag.BoolVar(&reportNodeCapacity, "report_node_capacity", false, "Publish the healthy GPUs' memory (amd.com/gpumem, MiB) and compute (amd.com/gpucores, 100 per GPU) as node capacity and allocatable.")
 	var excludeGPUs string
 	var hipLogLevel int
 	flag.IntVar(&hipLogLevel, "hip_log_level", 0, "LIBHIP_LOG_LEVEL for pods that load libamvgpu: 1 error, 2 warn, 3 info, 4 debug. 0 keeps the library default.")
