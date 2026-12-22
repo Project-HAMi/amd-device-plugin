@@ -209,8 +209,8 @@ func TestAllocatePartitionWithoutHAMiTrackedPod(t *testing.T) {
 		},
 	}
 	for id, want := range map[string][2]string{
-		"0000:06:00.0#spx": {"GPU-1", "0:0-31"},
-		"amdgpu_xcp_1#cpx": {"GPU-2", "0:0-7"},
+		"0000:06:00.0#spx": {"GPU-1", ""},
+		"amdgpu_xcp_1#cpx": {"GPU-2", ""},
 	} {
 		resp, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{
 			ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{id}}},

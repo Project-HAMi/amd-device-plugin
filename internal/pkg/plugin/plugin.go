@@ -1265,15 +1265,18 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 					cuAllocationSnapshot[d.UUID] = baseAllocation
 				}
 				cores := int(d.Usedcores)
+				whole := p.isWholeGPU(utils.ContainerDevices{d})
 				if cores == 0 {
-					if !p.isWholeGPU(utils.ContainerDevices{d}) {
+					if !whole {
 						// A memory-only slice (the scheduler's compute sharing)
 						// holds no CUs and gets no mask: it runs on every CU of
 						// the GPU, also on those other pods hold.
 						slicedCU = true
 						continue
 					}
-					// Whole GPU: mask every CU.
+					// Whole GPU without a core count: take every CU below, as
+					// the scheduler's whole GPU does, so a later pod sees the
+					// card as taken. It gets no mask either way.
 					cores = totalCUs
 				}
 				if !steady {
@@ -1287,9 +1290,12 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 				cuList := allocationToIDList(deltaAllocation, totalCUs)
 				// HSA_CU_MASK: GPU_list:CU_list[;GPU_list:CU_list]*.
 				// Use container-local device index as GPU_list and ID_List as CU_list.
-				hsaCuSets = append(hsaCuSets, fmt.Sprintf("%d:%s", i, cuList))
+				// A whole GPU owns every CU and gets no mask entry, while still recording its CUs below.
+				if !whole {
+					hsaCuSets = append(hsaCuSets, fmt.Sprintf("%d:%s", i, cuList))
+				}
 
-				slicedCU = slicedCU || !p.isWholeGPU(utils.ContainerDevices{d})
+				slicedCU = slicedCU || !whole
 				lists := []map[string]string{podCuAllocList}
 				if steady {
 					lists = append(lists, podSteadyList)
@@ -1303,7 +1309,8 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 					list[d.UUID] = merged
 				}
 			}
-			// A container whose GPUs all share their CUs runs without a mask.
+			// A container whose GPUs all take their whole GPU or share its CUs
+			// runs without a mask.
 			if len(hsaCuSets) > 0 {
 				car.Envs["HSA_CU_MASK"] = strings.Join(hsaCuSets, ";")
 			}
