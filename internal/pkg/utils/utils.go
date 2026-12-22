@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 )
 
@@ -267,7 +268,13 @@ func AllRegularInitContainersSucceeded(p *corev1.Pod) bool {
 // PodAllocationTrySuccess releases the node lock once no container of the pod
 // has devices left in its to-allocate annotation.
 func PodAllocationTrySuccess(nodeName string, lockName string, pod *corev1.Pod) {
-	refreshed, err := GetClient().CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	// Nothing calls this again for the pod, so one failed read would leave the
+	// node locked until the lock expires.
+	var refreshed *corev1.Pod
+	err := retry.OnError(retry.DefaultBackoff, func(err error) bool { return !apierrors.IsNotFound(err) }, func() (err error) {
+		refreshed, err = GetClient().CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+		return err
+	})
 	if err != nil {
 		klog.Errorf("Error getting pod %s/%s: %v", pod.Namespace, pod.Name, err)
 		return

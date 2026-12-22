@@ -66,13 +66,14 @@ const (
 	gpuCoresResource = "amd.com/gpucores"
 )
 
-// healthyCapacity sums the memory (MiB) and compute units of the healthy GPUs.
+// healthyCapacity sums the memory (MiB) and compute of the healthy GPUs. Pods
+// request gpucores in percent of a GPU, so each GPU counts 100.
 func healthyCapacity(devices []*utils.DeviceInfo) corev1.ResourceList {
 	var mem, cores int64
 	for _, d := range devices {
 		if d.Health {
 			mem += int64(d.Devmem)
-			cores += int64(d.Devcore)
+			cores += 100
 		}
 	}
 	return corev1.ResourceList{
@@ -180,6 +181,8 @@ type AMDGPUPlugin struct {
 	// dropping the GPU until the next discovery.
 	capacityMu   sync.Mutex
 	lastCapacity map[string]amdgpu.DeviceCapacity
+	// capacityFailures counts the failed reads per BDF since the last good one.
+	capacityFailures map[string]int
 	// dmemEnabled additionally caps sliced allocations through the kernel
 	// dmem cgroup controller when available, a hard driver-level VRAM cap
 	// that needs no LD_AUDIT injection (see Project-HAMi/amd-hami-core#6).
@@ -713,7 +716,7 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 			Type:         deviceType,
 			Numa:         numa,
 			Mode:         "",
-			Health:       !unhealthy[key] && !unhealthy[pciBDFByDevID[bdf]],
+			Health:       !unhealthy[key] && !unhealthy[pciBDFByDevID[bdf]] && p.capacityReadable(bdf),
 			DeviceVendor: "amd",
 			CustomInfo:   customInfo,
 		}
@@ -756,6 +759,10 @@ func (p *AMDGPUPlugin) deviceCapacity(bdf string, card int) (amdgpu.DeviceCapaci
 		if !ok {
 			return amdgpu.DeviceCapacity{}, err
 		}
+		if p.capacityFailures == nil {
+			p.capacityFailures = map[string]int{}
+		}
+		p.capacityFailures[bdf]++
 		glog.Warningf("GPU %s: libdrm capacity lookup failed (card%d), using the last value: %v", bdf, card, err)
 		return last, nil
 	}
@@ -763,7 +770,19 @@ func (p *AMDGPUPlugin) deviceCapacity(bdf string, card int) (amdgpu.DeviceCapaci
 		p.lastCapacity = map[string]amdgpu.DeviceCapacity{}
 	}
 	p.lastCapacity[bdf] = capacity
+	delete(p.capacityFailures, bdf)
 	return capacity, nil
+}
+
+// maxCapacityFailures is how many failed reads in a row, one per 30s
+// discovery, still count as the short EACCES that deviceCapacity bridges.
+const maxCapacityFailures = 3
+
+// capacityReadable reports whether the GPU at bdf could be read lately.
+func (p *AMDGPUPlugin) capacityReadable(bdf string) bool {
+	p.capacityMu.Lock()
+	defer p.capacityMu.Unlock()
+	return p.capacityFailures[bdf] < maxCapacityFailures
 }
 
 func marshalNodeDevices(devices []*utils.DeviceInfo) string {
@@ -865,7 +884,10 @@ func (p *AMDGPUPlugin) kubeletDevices(gpus map[string]map[string]interface{}, ho
 		}
 		numa := int64(device["numaNode"].(int))
 		glog.Infof("Watching GPU with bus ID: %s NUMA Node: %d", id, numa)
-		topology := &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: numa}}}
+		var topology *pluginapi.TopologyInfo
+		if numa >= 0 { // sysfs reports -1 when the GPU has no affinity
+			topology = &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: numa}}}
+		}
 		partitionType := device["computePartitionType"].(string) + "_" + device["memoryPartitionType"].(string)
 		if fixed, _ := device["computePartitionFixed"].(bool); fixed {
 			partitionType = "" // same grouping as UniquePartitionConfigCount: not a partitioned GPU
@@ -1014,11 +1036,10 @@ func (p *AMDGPUPlugin) deviceDataFromAllocationUUID(uuid string) (map[string]int
 		}
 		return nil, fmt.Errorf("ROCr UUID %q resolves to unavailable topology key %q", uuid, topoKey)
 	}
-	// kubelet split ids are "<bdf>#<slot>"; resolve the bare BDF directly.
-	if bdf := strings.SplitN(uuid, "#", 2)[0]; bdf != uuid {
-		if d, found := gpus[bdf]; found {
-			return d, nil
-		}
+	// kubelet ids are "<key>#<slot>", or "<key>#<type>" for a hard partition,
+	// whose suffix is already stripped here; resolve the bare key directly.
+	if d, found := gpus[strings.SplitN(uuid, "#", 2)[0]]; found {
+		return d, nil
 	}
 	if key := p.topologyKeyOfSlot(parseAMDGPUIndex(uuid)); key != "" {
 		if d, found := gpus[key]; found {
@@ -1071,10 +1092,8 @@ func (p *AMDGPUPlugin) rocrUUIDFromAllocationUUID(uuid string) (string, error) {
 	if rocrUUID, ok := toROCr[uuid]; ok {
 		return rocrUUID, nil
 	}
-	if bdf := strings.SplitN(uuid, "#", 2)[0]; bdf != uuid {
-		if rocrUUID, ok := bdfToROCr[bdf]; ok {
-			return rocrUUID, nil
-		}
+	if rocrUUID, ok := bdfToROCr[strings.SplitN(uuid, "#", 2)[0]]; ok {
+		return rocrUUID, nil
 	}
 	if key := p.topologyKeyOfSlot(parseAMDGPUIndex(uuid)); key != "" {
 		if rocrUUID, ok := bdfToROCr[key]; ok {
@@ -1362,6 +1381,7 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 					// namespace/name/UID to resolve a cgroup path from.
 					podNamespace, podName, podUID, qos := current.Namespace, current.Name, string(current.UID), current.Status.QOSClass
 					for _, d := range devreq {
+						d.Usedmem = podMemory(current, d)
 						go p.applyDmemCap(podNamespace, podName, podUID, qos, d)
 					}
 				}
@@ -1431,6 +1451,34 @@ func (p *AMDGPUPlugin) applyDmemCap(podNamespace, podName, podUID string, qos co
 		return
 	}
 	glog.Infof("dmem: capped %s at %d bytes on pod %s/%s (%s)", region, limitBytes, podNamespace, podName, podCgroup)
+}
+
+// podMemory is the most memory (MiB) the containers of pod may hold on d's GPU
+// at once. The dmem cap sits on the pod cgroup, which they all share. Regular
+// init containers run one by one, beside the sidecars only.
+func podMemory(pod *corev1.Pod, d utils.ContainerDevice) int32 {
+	devices, err := utils.DecodePodDevices(map[string]string{"amd": utils.DeviceAllocation}, pod.Annotations)
+	if err != nil {
+		glog.Warningf("dmem: decode allocation of pod %s/%s: %v", pod.Namespace, pod.Name, err)
+	}
+	var initPeak, sidecars, apps int32
+	for i, ctr := range devices["amd"] {
+		var mem int32
+		for _, c := range ctr {
+			if c.UUID == d.UUID {
+				mem += c.Usedmem
+			}
+		}
+		switch {
+		case i >= len(pod.Spec.InitContainers):
+			apps += mem
+		case utils.IsSidecarContainer(&pod.Spec.InitContainers[i]):
+			sidecars += mem
+		default:
+			initPeak = max(initPeak, mem)
+		}
+	}
+	return max(d.Usedmem, sidecars+max(initPeak, apps))
 }
 
 func (p *AMDGPUPlugin) cgroupRoot() string {
@@ -1635,12 +1683,17 @@ func computeQueues(topoNodesDir string, nodeId int) (int64, bool) {
 }
 
 // lookupDevice finds the registered device for an AMD SMI UUID or a kubelet
-// split id ("<bdf>#<slot>"), which only matches the registered pciBDF.
+// split id ("<bdf>#<slot>"), which only matches the registered pciBDF. An XCP
+// partition ("amdgpu_xcp_<n>#<type>") is registered under its ROCr UUID.
 func (p *AMDGPUPlugin) lookupDevice(uuid string) *utils.DeviceInfo {
+	bdf := strings.SplitN(uuid, "#", 2)[0]
 	p.mu.RLock()
 	cache := p.deviceCache
+	if strings.HasPrefix(bdf, "amdgpu_xcp_") {
+		uuid = p.bdfToROCrUUID[bdf]
+		bdf = uuid
+	}
 	p.mu.RUnlock()
-	bdf := strings.SplitN(uuid, "#", 2)[0]
 	for _, d := range cache {
 		if d == nil {
 			continue
@@ -1858,6 +1911,12 @@ func (p *AMDGPUPlugin) parseCuAllocation(annotations map[string]string, key stri
 		if uuid == "" {
 			return nil, fmt.Errorf("empty device uuid key in %s", key)
 		}
+		if p.lookupDevice(uuid) == nil && !p.mayAliasRegistered(uuid) {
+			// The GPU left the node or cannot be read. Nothing can be placed on
+			// it, so its CUs must not fail every Allocate on the other GPUs.
+			glog.Warningf("ignoring the CUs held on GPU %s: it is not registered", uuid)
+			continue
+		}
 		totalCUs, err := p.getDeviceTotalCUs(uuid)
 		if err != nil {
 			return nil, fmt.Errorf("device %q total CU lookup failed: %w", uuid, err)
@@ -1869,6 +1928,13 @@ func (p *AMDGPUPlugin) parseCuAllocation(annotations map[string]string, key stri
 		out[uuid] = alloc
 	}
 	return out, nil
+}
+
+// mayAliasRegistered reports whether an unknown device id can name CUs of a
+// registered GPU, left by another operating mode: "<uuid>#<type>" ids, or an
+// XCP partition's ROCr UUID while its parent is registered whole.
+func (p *AMDGPUPlugin) mayAliasRegistered(uuid string) bool {
+	return strings.Contains(uuid, "#") || (p.operatingMode != "partition" && strings.HasPrefix(uuid, "GPU-"))
 }
 
 // AMDGPULister connects this plugin to the device plugin Manager: the

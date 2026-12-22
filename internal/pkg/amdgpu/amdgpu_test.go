@@ -613,6 +613,22 @@ func TestWithoutExcluded(t *testing.T) {
 	}
 }
 
+// Excluding a partitioned GPU leaves none of its partitions behind.
+func TestWithoutExcludedPartitions(t *testing.T) {
+	gpus := map[string]map[string]interface{}{
+		"0000:06:00.0": {"card": 1, "devID": "0000:06:00:0"},
+		"amdgpu_xcp_0": {"card": 2, "devID": "0000:06:00:0"},
+		"0000:0a:00.0": {"card": 3, "devID": "0000:0a:00:0"},
+		"amdgpu_xcp_1": {"card": 4, "devID": "0000:0a:00:0"},
+	}
+	for id, want := range map[string]int{"0000:06:00.0": 2, "card1": 2, "card2": 3} {
+		got := withoutExcluded(gpus, []string{id})
+		if len(got) != want || got["amdgpu_xcp_0"] != nil || got["amdgpu_xcp_1"] == nil {
+			t.Errorf("excluding %s kept %v, want %d entries", id, got, want)
+		}
+	}
+}
+
 // A GPU with current_compute_partition but no available_compute_partition is
 // an SR-IOV VF: it reports a type it cannot change.
 func TestComputePartitionFixedForVF(t *testing.T) {
