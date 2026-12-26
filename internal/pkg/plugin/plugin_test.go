@@ -36,6 +36,7 @@ import (
 	"github.com/kubevirt/device-plugin-manager/pkg/dpm"
 	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -378,6 +379,147 @@ func TestAllocateFailsOnRealPendingPodError(t *testing.T) {
 		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"uuid-a"}}},
 	}); err == nil {
 		t.Fatal("Allocate = nil error on a real pending-pod lookup failure, want it to fail")
+	}
+}
+
+// The scheduler allocation annotation is not authenticated, so a forged entry
+// must not hand a container more memory than its own resource limits request
+// (HAMi #3078, #3041). The check runs before the annotation is erased, so a
+// rejected allocation leaves the entry in place and marks the pod failed.
+func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
+	limits := func(kv ...string) corev1.ResourceList {
+		rl := corev1.ResourceList{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			rl[corev1.ResourceName(kv[i])] = resource.MustParse(kv[i+1])
+		}
+		return rl
+	}
+	for _, tc := range []struct {
+		name          string
+		request       string
+		limits        corev1.ResourceList
+		wantErr       string
+		wantMask      string
+		wantMemoryEnv string
+	}{
+		{
+			// A forged annotation takes the whole card's memory while the
+			// container only limits itself to 4096 MiB.
+			name:    "forged memory above limit is rejected",
+			request: "uuid-a,AMDGPU,16304,0:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
+			wantErr: "is allocated 16304 MB on device uuid-a but requests 4096 MB",
+		},
+		{
+			name:    "whole GPU within limits passes",
+			request: "uuid-a,AMDGPU,16304,32:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "16304", "amd.com/gpucores", "32"),
+		},
+		{
+			name:          "memory slice within limit passes",
+			request:       "uuid-a,AMDGPU,4096,0:;",
+			limits:        limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
+			wantMemoryEnv: "4096m",
+		},
+		{
+			name:    "percentage request rejects memory above its share",
+			request: "uuid-a,AMDGPU,12000,32:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem-percentage", "50"),
+			wantErr: "is allocated 12000 MB on device uuid-a but requests 8152 MB",
+		},
+		{
+			name:          "percentage request allows memory at its share",
+			request:       "uuid-a,AMDGPU,8152,32:;",
+			limits:        limits("amd.com/gpu", "1", "amd.com/gpumem-percentage", "50"),
+			wantMask:      "0:0-31",
+			wantMemoryEnv: "8152m",
+		},
+		{
+			// AMD records Usedcores as a CU count (32 here), not the 25%
+			// request, so the core count must not be compared.
+			name:          "CU count above core percentage is not rejected",
+			request:       "uuid-a,AMDGPU,4096,32:;",
+			limits:        limits("amd.com/gpu", "1", "amd.com/gpumem", "4096", "amd.com/gpucores", "25"),
+			wantMask:      "0:0-31",
+			wantMemoryEnv: "4096m",
+		},
+		{
+			// DecodeContainerDevices accepts negative numbers; they must not
+			// slip under the greater-than limit check.
+			name:    "negative memory allocation is rejected",
+			request: "uuid-a,AMDGPU,-1,0:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "16304", "amd.com/gpucores", "32"),
+			wantErr: "negative allocation",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Annotations: map[string]string{
+					utils.BindTimeAnnotations:     "1",
+					utils.AssignedNodeAnnotations: "n",
+					utils.DeviceBindPhase:         utils.DeviceBindAllocating,
+					utils.DeviceToAllocate:        tc.request,
+				}},
+				Spec: corev1.PodSpec{NodeName: "n", Containers: []corev1.Container{{
+					Name: "c", Resources: corev1.ResourceRequirements{Limits: tc.limits},
+				}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n", Annotations: map[string]string{
+				utils.NodeLockKey: time.Now().Format(time.RFC3339) + ",ns,p",
+			}}}
+			cs := fake.NewSimpleClientset(node, pod)
+			old := utils.KubeClient
+			t.Cleanup(func() { utils.KubeClient = old })
+			utils.KubeClient = cs
+			t.Setenv(utils.NodeNameEnvName, "n")
+
+			p := &AMDGPUPlugin{
+				AMDGPUs:              map[string]map[string]interface{}{"0000:06:00.0": {"card": 1, "renderD": 129}},
+				amdSMIUUIDToTopology: map[string]string{"uuid-a": "0000:06:00.0"},
+				amdSMIUUIDToROCrUUID: map[string]string{"uuid-a": "GPU-1"},
+				deviceCache:          []*utils.DeviceInfo{{ID: "uuid-a", Devcore: 32, Devmem: 16304}},
+			}
+			resp, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{
+				ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"0000:06:00.0#0"}}},
+			})
+			got, getErr := cs.CoreV1().Pods("ns").Get(context.Background(), "p", metav1.GetOptions{})
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Allocate error = %v, want it to contain %q", err, tc.wantErr)
+				}
+				if got.Annotations[utils.DeviceBindPhase] != utils.DeviceBindFailed {
+					t.Errorf("%s = %q, want %q", utils.DeviceBindPhase, got.Annotations[utils.DeviceBindPhase], utils.DeviceBindFailed)
+				}
+				if got.Annotations[utils.DeviceToAllocate] != tc.request {
+					t.Errorf("%s = %q after rejection, want the annotation untouched at %q", utils.DeviceToAllocate, got.Annotations[utils.DeviceToAllocate], tc.request)
+				}
+				if len(resp.ContainerResponses) != 0 {
+					t.Errorf("ContainerResponses = %d on rejection, want 0", len(resp.ContainerResponses))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Allocate = %v, want success", err)
+			}
+			if len(resp.ContainerResponses) != 1 {
+				t.Fatalf("ContainerResponses = %d, want 1", len(resp.ContainerResponses))
+			}
+			envs := resp.ContainerResponses[0].Envs
+			if mask, set := envs["HSA_CU_MASK"]; tc.wantMask == "" {
+				if set {
+					t.Errorf("HSA_CU_MASK = %q, want none", mask)
+				}
+			} else if mask != tc.wantMask {
+				t.Errorf("HSA_CU_MASK = %q, want %q", mask, tc.wantMask)
+			}
+			if tc.wantMemoryEnv != "" && envs["HIP_DEVICE_MEMORY_LIMIT_0"] != tc.wantMemoryEnv {
+				t.Errorf("HIP_DEVICE_MEMORY_LIMIT_0 = %q, want %q", envs["HIP_DEVICE_MEMORY_LIMIT_0"], tc.wantMemoryEnv)
+			}
+		})
 	}
 }
 
