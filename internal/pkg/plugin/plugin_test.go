@@ -449,7 +449,26 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 			name:    "negative memory allocation is rejected",
 			request: "uuid-a,AMDGPU,-1,0:;",
 			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "16304", "amd.com/gpucores", "32"),
-			wantErr: "negative allocation",
+			wantErr: "invalid allocation",
+		},
+		{
+			// Zero memory reads as a whole GPU without a limit.
+			name:    "zero memory allocation is rejected",
+			request: "uuid-a,AMDGPU,0,0:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
+			wantErr: "invalid allocation",
+		},
+		{
+			name:    "more devices than requested is rejected",
+			request: "uuid-a,AMDGPU,4096,0:uuid-a,AMDGPU,4096,0:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
+			wantErr: "device count mismatch",
+		},
+		{
+			name:    "malformed annotation is rejected",
+			request: "uuid-a,AMDGPU,x,0:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
+			wantErr: "parse device memory",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -478,6 +497,7 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 				AMDGPUs:              map[string]map[string]interface{}{"0000:06:00.0": {"card": 1, "renderD": 129}},
 				amdSMIUUIDToTopology: map[string]string{"uuid-a": "0000:06:00.0"},
 				amdSMIUUIDToROCrUUID: map[string]string{"uuid-a": "GPU-1"},
+				bdfToROCrUUID:        map[string]string{"0000:06:00.0": "GPU-1"},
 				deviceCache:          []*utils.DeviceInfo{{ID: "uuid-a", Devcore: 32, Devmem: 16304}},
 			}
 			resp, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{

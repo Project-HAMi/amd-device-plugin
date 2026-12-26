@@ -18,6 +18,7 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -62,6 +63,8 @@ var splitCount = 0
 // memory and compute units as node capacity. Set once at startup from
 // AMDGPULister.ReportNodeCapacity.
 var reportNodeCapacity = false
+
+var errDeviceCount = errors.New("device count mismatch")
 
 // hamiAMDDevice is the HAMi AMD backend that derives a container's resource
 // request the same way the scheduler does. Initialized once at package load:
@@ -1186,9 +1189,14 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 	for idx := range r.ContainerRequests {
 		currentCtr, devreq, err := utils.GetNextDeviceRequest("amd", *current)
 		if err != nil || len(devreq) != len(r.ContainerRequests[idx].DevicesIds) {
-			// No usable scheduler annotation for this container (missing,
-			// malformed, or a different device count than kubelet passed);
-			// fall back to kubelet's own allocation as whole GPUs.
+			// An annotation that does not match the request must not turn into
+			// whole GPUs without a limit.
+			if _, ok := current.Annotations[utils.DeviceToAllocate]; ok {
+				utils.PodAllocationFailed(nodename, current, NodeLockName)
+				return &pluginapi.AllocateResponse{}, fmt.Errorf("unusable %s: %d devices for %d requested: %w", utils.DeviceToAllocate, len(devreq), len(r.ContainerRequests[idx].DevicesIds), cmp.Or(err, errDeviceCount))
+			}
+			// No scheduler annotation: fall back to kubelet's own allocation
+			// as whole GPUs.
 			glog.Warningf("annotation allocation unavailable (%v); using kubelet device ids %v", err, r.ContainerRequests[idx].DevicesIds)
 			devreq = utils.ContainerDevices{}
 			for _, id := range r.ContainerRequests[idx].DevicesIds {
@@ -1665,11 +1673,11 @@ func (p *AMDGPUPlugin) registeredMemoryMB(uuid string) (int64, bool) {
 // AMD books Usedcores as a CU count rather than the requested percentage, so
 // cores are not compared (device.CoresVendorEncoded).
 func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, allocated utils.ContainerDevices) error {
-	// DecodeContainerDevices parses with ParseInt and accepts negatives, which
-	// would slip under a greater-than limit check (and read as a whole GPU).
+	// The scheduler always books memory. Zero or a negative value would slip
+	// under a greater-than limit check and read as a whole GPU.
 	for _, d := range allocated {
-		if d.Usedmem < 0 || d.Usedcores < 0 {
-			return fmt.Errorf("container %s has a negative allocation on device %s: memory %d MB, cores %d", ctr.Name, d.UUID, d.Usedmem, d.Usedcores)
+		if d.Usedmem <= 0 || d.Usedcores < 0 {
+			return fmt.Errorf("container %s has an invalid allocation on device %s: memory %d MB, cores %d", ctr.Name, d.UUID, d.Usedmem, d.Usedcores)
 		}
 	}
 	req, err := hamiAMDDevice.GenerateResourceRequests(ctr)
