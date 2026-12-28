@@ -13,7 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -241,23 +241,39 @@ func TestOwnNodeNameRequiresDownwardAPI(t *testing.T) {
 	}
 }
 
+// nodeClient serves the Get and Update of Reconcile. The controller-runtime fake
+// client breaks on k8s.io releases that controller-runtime does not support yet.
+type nodeClient struct {
+	client.Client
+	node *corev1.Node
+}
+
+func (c *nodeClient) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	if key.Name != c.node.Name {
+		return fmt.Errorf("unexpected node %q", key.Name)
+	}
+	c.node.DeepCopyInto(obj.(*corev1.Node))
+	return nil
+}
+
+func (c *nodeClient) Update(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+	c.node = obj.(*corev1.Node).DeepCopy()
+	return nil
+}
+
 func TestReconcileReplacesManagedLabels(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-1", Labels: map[string]string{
 		"amd.com/gpu.vram":         "8G",
 		"beta.amd.com/gpu.vram.8G": "1",
 		"team":                     "ml",
 	}}}
-	c := fake.NewClientBuilder().WithObjects(node).Build()
+	c := &nodeClient{node: node}
 	r := &reconcileNodeLabels{client: c, log: log, labels: map[string]string{"amd.com/gpu.vram": "16G"}}
 	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "gpu-1"}}); err != nil {
 		t.Fatal(err)
 	}
-	got := &corev1.Node{}
-	if err := c.Get(context.Background(), types.NamespacedName{Name: "gpu-1"}, got); err != nil {
-		t.Fatal(err)
-	}
 	want := map[string]string{"amd.com/gpu.vram": "16G", "team": "ml"}
-	if !reflect.DeepEqual(got.Labels, want) {
-		t.Errorf("labels = %v, want %v", got.Labels, want)
+	if !reflect.DeepEqual(c.node.Labels, want) {
+		t.Errorf("labels = %v, want %v", c.node.Labels, want)
 	}
 }
