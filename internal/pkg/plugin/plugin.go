@@ -1667,11 +1667,12 @@ func (p *AMDGPUPlugin) registeredMemoryMB(uuid string) (int64, bool) {
 }
 
 // validateContainerAllocation rejects a scheduler annotation that grants the
-// container more memory than its own resource limits request (HAMi #3078,
-// #3041). The annotation is only proof of what the scheduler wrote, and a
-// forged one must not hand out more VRAM than the container spec allows.
-// AMD books Usedcores as a CU count rather than the requested percentage, so
-// cores are not compared (device.CoresVendorEncoded).
+// container more memory or compute than its own resource limits request
+// (HAMi #3078, #3041). The annotation is only proof of what the scheduler
+// wrote, and a forged one must not hand out more VRAM or CUs than the
+// container spec allows. AMD books Usedcores as a CU count rather than the
+// requested percentage, so each card's core limit is resolved through the
+// scheduler's AMD scoring before comparing.
 func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, allocated utils.ContainerDevices) error {
 	// The scheduler always books memory. Zero or a negative value would slip
 	// under a greater-than limit check and read as a whole GPU.
@@ -1693,7 +1694,50 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, alloca
 			Usedcores: int64(d.Usedcores),
 		})
 	}
-	return device.ValidateContainerAllocation(ctr.Name, req, devs, p.registeredMemoryMB, device.CoresVendorEncoded)
+	// Memory is compared in the shared helper; cores stay vendor-encoded there
+	// because the annotation carries a CU count, so check them here.
+	if err := device.ValidateContainerAllocation(ctr.Name, req, devs, p.registeredMemoryMB, device.CoresVendorEncoded); err != nil {
+		return err
+	}
+	for _, d := range allocated {
+		limit, ok := p.coreLimitCU(d.UUID, req)
+		if !ok {
+			continue
+		}
+		if int64(d.Usedcores) > limit {
+			return fmt.Errorf("container %s is allocated %d CUs on device %s but requests %d%% of its cores (%d CUs)",
+				ctr.Name, d.Usedcores, d.UUID, req.Coresreq, limit)
+		}
+	}
+	return nil
+}
+
+// coreLimitCU returns the compute units HAMi's AMD Fit books for req on the
+// card behind uuid: the core percentage resolved to CUs, rounded up to whole
+// WGPs on RDNA, capped at the card's CU count. A UUID with a hard-partition
+// suffix resolves like registeredMemoryMB.
+func (p *AMDGPUPlugin) coreLimitCU(uuid string, req device.ContainerDeviceRequest) (int64, bool) {
+	d := p.lookupDevice(stripPartitionModeSuffix(uuid))
+	if d == nil || d.Devcore <= 0 {
+		return 0, false
+	}
+	unit := 1
+	switch v := d.CustomInfo["cuPerWGP"].(type) {
+	case int:
+		unit = v
+	case float64:
+		unit = int(v)
+	}
+	// ScoringResources reads cuPerWGP as float64 (the scheduler's copy went
+	// through JSON), while the plugin's map still holds the int it published.
+	usage := &device.DeviceUsage{
+		ID:         d.ID,
+		Totalmem:   int64(d.Devmem),
+		Totalcore:  int64(d.Devcore),
+		CustomInfo: map[string]any{"cuPerWGP": float64(unit)},
+	}
+	_, cores := hamiAMDDevice.ScoringResources(usage, req)
+	return cores, true
 }
 
 // isWholeGPU reports whether every device in the request takes its full GPU.
