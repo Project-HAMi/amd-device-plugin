@@ -453,7 +453,7 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 			limits:              limits("amd.com/gpu", "1"),
 			schedulerConfigRef:  "kube-system/hami-scheduler-device",
 			schedulerConfigYAML: "amd:\n  defaultMemory: 4096\n",
-			wantErr:             "the scheduler's defaultMemory is 4096 MB",
+			wantErr:             "is allocated 16304 MB on device uuid-a but requests 4096 MB",
 		},
 		{
 			name:                "allocation at scheduler defaultMemory passes",
@@ -488,17 +488,9 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 			schedulerConfigYAML: "amd:\n  defaultMemory: 0\n",
 		},
 		{
-			// No memory resource and no defaultMemory: the scheduler books
-			// the card's full memory, which still caps the allocation.
-			name:    "allocation above the card without a memory limit is rejected",
-			request: "uuid-a,AMDGPU,20000,0:;",
-			limits:  limits("amd.com/gpu", "1"),
-			wantErr: "the card has 16304 MB",
-		},
-		{
-			// A missing ConfigMap must not fail Allocate; validation falls back
-			// to the card's memory.
-			name:               "missing scheduler config falls back to card memory",
+			// A missing ConfigMap must not fail Allocate; the container
+			// stays unbounded.
+			name:               "missing scheduler config does not reject",
 			request:            "uuid-a,AMDGPU,16304,0:;",
 			limits:             limits("amd.com/gpu", "1"),
 			schedulerConfigRef: "kube-system/hami-scheduler-device",

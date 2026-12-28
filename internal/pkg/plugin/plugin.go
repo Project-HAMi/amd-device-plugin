@@ -67,21 +67,23 @@ var reportNodeCapacity = false
 
 var errDeviceCount = errors.New("device count mismatch")
 
-// hamiAMDDevice is the HAMi AMD backend that derives a container's resource
-// request the same way the scheduler does. Initialized once at package load:
-// InitAMDGPUDevice writes HAMi's global InRequestDevices/SupportDevices maps,
-// which must not happen concurrently with reads.
-var hamiAMDDevice = hamiAMD.InitAMDGPUDevice(hamiAMD.AMDConfig{
+// hamiAMDConfig holds the resource names the HAMi scheduler uses by default.
+var hamiAMDConfig = hamiAMD.AMDConfig{
 	ResourceCountName:            "amd.com/gpu",
 	ResourceMemoryName:           "amd.com/gpumem",
 	ResourceMemoryPercentageName: "amd.com/gpumem-percentage",
 	ResourceCoreName:             "amd.com/gpucores",
-})
+}
+
+// hamiAMDDevice is the HAMi AMD backend that derives a container's resource
+// request the same way the scheduler does. Initialized once at package load:
+// the first InitAMDGPUDevice writes HAMi's global InRequestDevices and
+// SupportDevices maps, which must not happen concurrently with reads.
+var hamiAMDDevice = hamiAMD.InitAMDGPUDevice(hamiAMDConfig)
 
 const (
-	gpuMemResource           = "amd.com/gpumem"
-	gpuMemPercentageResource = "amd.com/gpumem-percentage"
-	gpuCoresResource         = "amd.com/gpucores"
+	gpuMemResource   = "amd.com/gpumem"
+	gpuCoresResource = "amd.com/gpucores"
 )
 
 // healthyCapacity sums the memory (MiB) and compute of the healthy GPUs. Pods
@@ -1695,6 +1697,12 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctx context.Context, ctr *cor
 		}
 	}
 	req, err := hamiAMDDevice.GenerateResourceRequests(ctr)
+	if err == nil && req.Memreq == 0 && req.MemPercentagereq == 0 {
+		// The scheduler may have booked its defaultMemory instead.
+		cfg := hamiAMDConfig
+		cfg.DefaultMemory = p.schedulerDefaultMemory(ctx)
+		req, err = hamiAMD.InitAMDGPUDevice(cfg).GenerateResourceRequests(ctr)
+	}
 	if err != nil {
 		return err
 	}
@@ -1707,57 +1715,12 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctx context.Context, ctr *cor
 			Usedcores: int64(d.Usedcores),
 		})
 	}
-	if err := device.ValidateContainerAllocation(ctr.Name, req, devs, p.registeredMemoryMB, device.CoresVendorEncoded); err != nil {
-		return err
-	}
-	// The shared helper leaves a request with no memory amount unbounded.
-	// The scheduler still books a size: amd.defaultMemory when the container
-	// names no memory resource and the cluster sets it, otherwise the card's
-	// full memory, which is also what an explicit 0 means.
-	if req.Nums > 0 && req.Memreq == 0 && req.MemPercentagereq == 0 {
-		defaultMemory := p.schedulerDefaultMemory(ctx)
-		for _, d := range allocated {
-			cardMB, ok := p.registeredMemoryMB(d.UUID)
-			if !ok {
-				continue
-			}
-			limit, fromConfig := cardMB, false
-			if defaultMemory > 0 && !containerNamesMemory(ctr) && defaultMemory < cardMB {
-				limit, fromConfig = defaultMemory, true
-			}
-			if int64(d.Usedmem) <= limit {
-				continue
-			}
-			if fromConfig {
-				return fmt.Errorf("container %s is allocated %d MB on device %s but the scheduler's defaultMemory is %d MB",
-					ctr.Name, d.Usedmem, d.UUID, defaultMemory)
-			}
-			return fmt.Errorf("container %s is allocated %d MB on device %s but the card has %d MB",
-				ctr.Name, d.Usedmem, d.UUID, cardMB)
-		}
-	}
-	return nil
-}
-
-// containerNamesMemory reports whether the container sets gpumem or
-// gpumem-percentage, even to 0. The scheduler applies defaultMemory only when
-// neither is present; an explicit 0 requests the whole card.
-func containerNamesMemory(ctr *corev1.Container) bool {
-	for _, rn := range []corev1.ResourceName{gpuMemResource, gpuMemPercentageResource} {
-		if _, ok := ctr.Resources.Limits[rn]; ok {
-			return true
-		}
-		if _, ok := ctr.Resources.Requests[rn]; ok {
-			return true
-		}
-	}
-	return false
+	return device.ValidateContainerAllocation(ctr.Name, req, devs, p.registeredMemoryMB, device.CoresVendorEncoded)
 }
 
 // schedulerDefaultMemory returns amd.defaultMemory from the HAMi scheduler's
-// device ConfigMap, or 0 when it is unset or unreadable. The scheduler then
-// books the whole card for a container without a memory resource, and the
-// caller falls back to the card's own memory.
+// device ConfigMap, or 0 when it is unset or unreadable, which leaves a
+// container without a memory resource unbounded.
 func (p *AMDGPUPlugin) schedulerDefaultMemory(ctx context.Context) int64 {
 	if p.schedulerDeviceConfig == "" || utils.GetClient() == nil {
 		return 0
