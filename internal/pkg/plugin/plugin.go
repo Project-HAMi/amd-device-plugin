@@ -18,6 +18,7 @@
 package plugin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Project-HAMi/HAMi/pkg/device"
+	hamiAMD "github.com/Project-HAMi/HAMi/pkg/device/amd"
 	"github.com/Project-HAMi/amd-device-plugin/internal/pkg/allocator"
 	"github.com/Project-HAMi/amd-device-plugin/internal/pkg/amdgpu"
 	"github.com/Project-HAMi/amd-device-plugin/internal/pkg/amdsmi"
@@ -60,6 +63,19 @@ var splitCount = 0
 // memory and compute units as node capacity. Set once at startup from
 // AMDGPULister.ReportNodeCapacity.
 var reportNodeCapacity = false
+
+var errDeviceCount = errors.New("device count mismatch")
+
+// hamiAMDDevice is the HAMi AMD backend that derives a container's resource
+// request the same way the scheduler does. Initialized once at package load:
+// InitAMDGPUDevice writes HAMi's global InRequestDevices/SupportDevices maps,
+// which must not happen concurrently with reads.
+var hamiAMDDevice = hamiAMD.InitAMDGPUDevice(hamiAMD.AMDConfig{
+	ResourceCountName:            "amd.com/gpu",
+	ResourceMemoryName:           "amd.com/gpumem",
+	ResourceMemoryPercentageName: "amd.com/gpumem-percentage",
+	ResourceCoreName:             "amd.com/gpucores",
+})
 
 const (
 	gpuMemResource   = "amd.com/gpumem"
@@ -1173,9 +1189,14 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 	for idx := range r.ContainerRequests {
 		currentCtr, devreq, err := utils.GetNextDeviceRequest("amd", *current)
 		if err != nil || len(devreq) != len(r.ContainerRequests[idx].DevicesIds) {
-			// No usable scheduler annotation for this container (missing,
-			// malformed, or a different device count than kubelet passed);
-			// fall back to kubelet's own allocation as whole GPUs.
+			// An annotation that does not match the request must not turn into
+			// whole GPUs without a limit.
+			if _, ok := current.Annotations[utils.DeviceToAllocate]; ok {
+				utils.PodAllocationFailed(nodename, current, NodeLockName)
+				return &pluginapi.AllocateResponse{}, fmt.Errorf("unusable %s: %d devices for %d requested: %w", utils.DeviceToAllocate, len(devreq), len(r.ContainerRequests[idx].DevicesIds), cmp.Or(err, errDeviceCount))
+			}
+			// No scheduler annotation: fall back to kubelet's own allocation
+			// as whole GPUs.
 			glog.Warningf("annotation allocation unavailable (%v); using kubelet device ids %v", err, r.ContainerRequests[idx].DevicesIds)
 			devreq = utils.ContainerDevices{}
 			for _, id := range r.ContainerRequests[idx].DevicesIds {
@@ -1183,6 +1204,13 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 			}
 		} else {
 			glog.Infof("scheduler allocation for container %s: %+v", currentCtr.Name, devreq)
+			// The annotation is not authenticated; reject an allocation
+			// granting more than the container's own limits before erasing it
+			// (erasing patches the API server and consumes the entry).
+			if err := p.validateContainerAllocation(&currentCtr, devreq); err != nil {
+				utils.PodAllocationFailed(nodename, current, NodeLockName)
+				return &pluginapi.AllocateResponse{}, err
+			}
 			err = utils.EraseNextDeviceTypeFromAnnotation("amd", *current)
 			if err != nil {
 				utils.PodAllocationFailed(nodename, current, NodeLockName)
@@ -1624,6 +1652,48 @@ func (p *AMDGPUPlugin) validateNodeLockOwner(ctx context.Context, nodeName strin
 		return fmt.Errorf("node %s lock is owned by %s/%s, not %s/%s", nodeName, namespace, name, pod.Namespace, pod.Name)
 	}
 	return nil
+}
+
+// registeredMemoryMB returns the memory in MiB this plugin registered for the
+// card uuid, the same value the HAMi scheduler sized Fit against. A UUID with
+// a hard-partition suffix ("<UUID>#spx") resolves like lookupDevice's other
+// callers by stripping the suffix first.
+func (p *AMDGPUPlugin) registeredMemoryMB(uuid string) (int64, bool) {
+	d := p.lookupDevice(stripPartitionModeSuffix(uuid))
+	if d == nil || d.Devmem <= 0 {
+		return 0, false
+	}
+	return int64(d.Devmem), true
+}
+
+// validateContainerAllocation rejects a scheduler annotation that grants the
+// container more memory than its own resource limits request (HAMi #3078,
+// #3041). The annotation is only proof of what the scheduler wrote, and a
+// forged one must not hand out more VRAM than the container spec allows.
+// AMD books Usedcores as a CU count rather than the requested percentage, so
+// cores are not compared (device.CoresVendorEncoded).
+func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, allocated utils.ContainerDevices) error {
+	// The scheduler always books memory. Zero or a negative value would slip
+	// under a greater-than limit check and read as a whole GPU.
+	for _, d := range allocated {
+		if d.Usedmem <= 0 || d.Usedcores < 0 {
+			return fmt.Errorf("container %s has an invalid allocation on device %s: memory %d MB, cores %d", ctr.Name, d.UUID, d.Usedmem, d.Usedcores)
+		}
+	}
+	req, err := hamiAMDDevice.GenerateResourceRequests(ctr)
+	if err != nil {
+		return err
+	}
+	devs := make(device.ContainerDevices, 0, len(allocated))
+	for _, d := range allocated {
+		devs = append(devs, device.ContainerDevice{
+			UUID:      d.UUID,
+			Type:      d.Type,
+			Usedmem:   int64(d.Usedmem),
+			Usedcores: int64(d.Usedcores),
+		})
+	}
+	return device.ValidateContainerAllocation(ctr.Name, req, devs, p.registeredMemoryMB, device.CoresVendorEncoded)
 }
 
 // isWholeGPU reports whether every device in the request takes its full GPU.
