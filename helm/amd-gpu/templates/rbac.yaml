@@ -40,8 +40,8 @@ subjects:
 {{- with .Values.dp.schedulerDeviceConfig }}
 {{- if and .namespace .name }}
 ---
-# amd.defaultMemory in the HAMi scheduler device ConfigMap bounds containers
-# that set no memory limit.
+# The amd defaults in the HAMi scheduler device ConfigMap bound containers that
+# set no memory or core limit.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

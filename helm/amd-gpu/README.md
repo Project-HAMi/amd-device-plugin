@@ -38,7 +38,7 @@ helm install amd-gpu ./helm/amd-gpu -n kube-system
 | dp.allocatorPolicy | string | `"besteffort"` | Multi-GPU preferred allocation: `besteffort` (same as `binpack`) or `spread`. |
 | dp.dmemBackend | bool | `true` | Also cap sliced VRAM with the kernel dmem cgroup; skipped on nodes without dmem or the systemd cgroup driver. |
 | dp.schedulerDeviceConfig.namespace | string | `"kube-system"` | Namespace of the HAMi scheduler device ConfigMap. |
-| dp.schedulerDeviceConfig.name | string | `"hami-scheduler-device"` | ConfigMap to read `amd.defaultMemory` from; it bounds validation of containers that set no memory limit. Empty disables the lookup and RBAC rule. |
+| dp.schedulerDeviceConfig.name | string | `"hami-scheduler-device"` | ConfigMap to read the `amd` defaults from; they bound validation of containers that set no memory or core limit. Empty disables the lookup and RBAC rule. |
 | dp.muslFailClosed.enabled | bool | `false` | Refuse a slice whose image cannot load the memory hook (musl, static, or glibc older than 2.34), unless dmem caps it. Experimental. |
 | dp.muslFailClosed.ctrPath | string | `"/var/lib/rancher/rke2/bin/ctr"` | Host path of `ctr` (RKE2 default; on k3s `/var/lib/rancher/k3s/data/current/bin/ctr`). |
 | dp.muslFailClosed.containerdSocketDir | string | `"/run/k3s/containerd"` | Host directory of the containerd socket. |
