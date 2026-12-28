@@ -53,6 +53,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+	"sigs.k8s.io/yaml"
 )
 
 // splitCount is how many workloads may share one GPU. Set once at startup
@@ -66,16 +67,19 @@ var reportNodeCapacity = false
 
 var errDeviceCount = errors.New("device count mismatch")
 
-// hamiAMDDevice is the HAMi AMD backend that derives a container's resource
-// request the same way the scheduler does. Initialized once at package load:
-// InitAMDGPUDevice writes HAMi's global InRequestDevices/SupportDevices maps,
-// which must not happen concurrently with reads.
-var hamiAMDDevice = hamiAMD.InitAMDGPUDevice(hamiAMD.AMDConfig{
+// hamiAMDConfig holds the resource names the HAMi scheduler uses by default.
+var hamiAMDConfig = hamiAMD.AMDConfig{
 	ResourceCountName:            "amd.com/gpu",
 	ResourceMemoryName:           "amd.com/gpumem",
 	ResourceMemoryPercentageName: "amd.com/gpumem-percentage",
 	ResourceCoreName:             "amd.com/gpucores",
-})
+}
+
+// hamiAMDDevice is the HAMi AMD backend that derives a container's resource
+// request the same way the scheduler does. Initialized once at package load:
+// the first InitAMDGPUDevice writes HAMi's global InRequestDevices and
+// SupportDevices maps, which must not happen concurrently with reads.
+var hamiAMDDevice = hamiAMD.InitAMDGPUDevice(hamiAMDConfig)
 
 const (
 	gpuMemResource   = "amd.com/gpumem"
@@ -175,8 +179,12 @@ type AMDGPUPlugin struct {
 	computePartition string
 	// cdiSpecDir, when set, makes Allocate hand out CDI devices described
 	// by a spec written there instead of raw device nodes.
-	cdiSpecDir         string
-	allocatorInitError bool
+	cdiSpecDir string
+	// schedulerDeviceConfig is the namespace/name of the HAMi scheduler's
+	// device ConfigMap. Its amd.defaultMemory bounds a container that names
+	// no memory resource; empty disables the lookup.
+	schedulerDeviceConfig string
+	allocatorInitError    bool
 	// amdSMIUUIDToTopology maps the stable AMD SMI device UUID published in
 	// DeviceInfo.ID back to the local topology key required during Allocate.
 	amdSMIUUIDToTopology map[string]string
@@ -246,6 +254,14 @@ func WithCDISpecDir(dir string) AMDGPUPluginOption {
 func WithAllocator(a allocator.Policy) AMDGPUPluginOption {
 	return func(p *AMDGPUPlugin) {
 		p.devAllocator = a
+	}
+}
+
+// WithSchedulerDeviceConfig sets the namespace/name of the HAMi scheduler
+// device ConfigMap read for amd.defaultMemory during allocation validation.
+func WithSchedulerDeviceConfig(ref string) AMDGPUPluginOption {
+	return func(p *AMDGPUPlugin) {
+		p.schedulerDeviceConfig = ref
 	}
 }
 
@@ -1207,7 +1223,7 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 			// The annotation is not authenticated; reject an allocation
 			// granting more than the container's own limits before erasing it
 			// (erasing patches the API server and consumes the entry).
-			if err := p.validateContainerAllocation(&currentCtr, devreq); err != nil {
+			if err := p.validateContainerAllocation(ctx, &currentCtr, devreq); err != nil {
 				utils.PodAllocationFailed(nodename, current, NodeLockName)
 				return &pluginapi.AllocateResponse{}, err
 			}
@@ -1672,7 +1688,7 @@ func (p *AMDGPUPlugin) registeredMemoryMB(uuid string) (int64, bool) {
 // forged one must not hand out more VRAM than the container spec allows.
 // AMD books Usedcores as a CU count rather than the requested percentage, so
 // cores are not compared (device.CoresVendorEncoded).
-func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, allocated utils.ContainerDevices) error {
+func (p *AMDGPUPlugin) validateContainerAllocation(ctx context.Context, ctr *corev1.Container, allocated utils.ContainerDevices) error {
 	// The scheduler always books memory. Zero or a negative value would slip
 	// under a greater-than limit check and read as a whole GPU.
 	for _, d := range allocated {
@@ -1681,6 +1697,12 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, alloca
 		}
 	}
 	req, err := hamiAMDDevice.GenerateResourceRequests(ctr)
+	if err == nil && req.Memreq == 0 && req.MemPercentagereq == 0 {
+		// The scheduler may have booked its defaultMemory instead.
+		cfg := hamiAMDConfig
+		cfg.DefaultMemory = p.schedulerDefaultMemory(ctx)
+		req, err = hamiAMD.InitAMDGPUDevice(cfg).GenerateResourceRequests(ctr)
+	}
 	if err != nil {
 		return err
 	}
@@ -1694,6 +1716,35 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, alloca
 		})
 	}
 	return device.ValidateContainerAllocation(ctr.Name, req, devs, p.registeredMemoryMB, device.CoresVendorEncoded)
+}
+
+// schedulerDefaultMemory returns amd.defaultMemory from the HAMi scheduler's
+// device ConfigMap, or 0 when it is unset or unreadable, which leaves a
+// container without a memory resource unbounded.
+func (p *AMDGPUPlugin) schedulerDefaultMemory(ctx context.Context) int64 {
+	if p.schedulerDeviceConfig == "" || utils.GetClient() == nil {
+		return 0
+	}
+	namespace, name, ok := strings.Cut(p.schedulerDeviceConfig, "/")
+	if !ok || namespace == "" || name == "" {
+		glog.Warningf("scheduler device config %q is not namespace/name, ignoring", p.schedulerDeviceConfig)
+		return 0
+	}
+	cm, err := utils.GetClient().CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		glog.Warningf("read scheduler device config %s: %v; not bounding by defaultMemory", p.schedulerDeviceConfig, err)
+		return 0
+	}
+	var cfg struct {
+		AMD struct {
+			DefaultMemory int64 `json:"defaultMemory"`
+		} `json:"amd"`
+	}
+	if err := yaml.Unmarshal([]byte(cm.Data["device-config.yaml"]), &cfg); err != nil {
+		glog.Warningf("parse scheduler device config %s: %v; not bounding by defaultMemory", p.schedulerDeviceConfig, err)
+		return 0
+	}
+	return max(cfg.AMD.DefaultMemory, 0)
 }
 
 // isWholeGPU reports whether every device in the request takes its full GPU.
@@ -2042,6 +2093,9 @@ type AMDGPULister struct {
 	// socket this pod's own mount namespace can see, used only when
 	// MuslFailClosed is set.
 	CtrPath, ContainerdSocket string
+	// SchedulerDeviceConfig is the namespace/name of the HAMi scheduler device
+	// ConfigMap read for amd.defaultMemory; empty disables the lookup.
+	SchedulerDeviceConfig string
 }
 
 // GetResourceNamespace must return namespace (vendor ID) of implemented Lister. e.g. for
@@ -2092,6 +2146,7 @@ func (l *AMDGPULister) NewPlugin(resourceLastName string) dpm.PluginInterface {
 		WithDmemBackend(l.DmemBackend && dmemUsable()),
 		WithHipLogLevel(l.HipLogLevel),
 		WithMuslFailClosed(l.MuslFailClosed, l.CtrPath, l.ContainerdSocket),
+		WithSchedulerDeviceConfig(l.SchedulerDeviceConfig),
 	}
 	return NewAMDGPUPlugin(options...)
 }
