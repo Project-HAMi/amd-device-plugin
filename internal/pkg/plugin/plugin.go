@@ -53,6 +53,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/types"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+	"sigs.k8s.io/yaml"
 )
 
 // splitCount is how many workloads may share one GPU. Set once at startup
@@ -66,16 +67,20 @@ var reportNodeCapacity = false
 
 var errDeviceCount = errors.New("device count mismatch")
 
-// hamiAMDDevice is the HAMi AMD backend that derives a container's resource
-// request the same way the scheduler does. Initialized once at package load:
-// InitAMDGPUDevice writes HAMi's global InRequestDevices/SupportDevices maps,
-// which must not happen concurrently with reads.
-var hamiAMDDevice = hamiAMD.InitAMDGPUDevice(hamiAMD.AMDConfig{
+// hamiAMDConfig holds the resource names the HAMi scheduler uses by default.
+// ComputeSharing keeps the core request at 0 unless the container or the
+// scheduler's defaultCores sets one, so 0 means there is no core limit.
+var hamiAMDConfig = hamiAMD.AMDConfig{
 	ResourceCountName:            "amd.com/gpu",
 	ResourceMemoryName:           "amd.com/gpumem",
 	ResourceMemoryPercentageName: "amd.com/gpumem-percentage",
 	ResourceCoreName:             "amd.com/gpucores",
-})
+	ComputeSharing:               true,
+}
+
+// InitAMDGPUDevice writes HAMi's global InRequestDevices and SupportDevices maps
+// on its first call only, which must not happen concurrently with reads.
+var _ = hamiAMD.InitAMDGPUDevice(hamiAMDConfig)
 
 const (
 	gpuMemResource   = "amd.com/gpumem"
@@ -175,8 +180,12 @@ type AMDGPUPlugin struct {
 	computePartition string
 	// cdiSpecDir, when set, makes Allocate hand out CDI devices described
 	// by a spec written there instead of raw device nodes.
-	cdiSpecDir         string
-	allocatorInitError bool
+	cdiSpecDir string
+	// schedulerDeviceConfig is the namespace/name of the HAMi scheduler's
+	// device ConfigMap. Its amd defaults bound a container that names no
+	// memory or cores; empty disables the lookup.
+	schedulerDeviceConfig string
+	allocatorInitError    bool
 	// amdSMIUUIDToTopology maps the stable AMD SMI device UUID published in
 	// DeviceInfo.ID back to the local topology key required during Allocate.
 	amdSMIUUIDToTopology map[string]string
@@ -246,6 +255,14 @@ func WithCDISpecDir(dir string) AMDGPUPluginOption {
 func WithAllocator(a allocator.Policy) AMDGPUPluginOption {
 	return func(p *AMDGPUPlugin) {
 		p.devAllocator = a
+	}
+}
+
+// WithSchedulerDeviceConfig sets the namespace/name of the HAMi scheduler
+// device ConfigMap read for its amd defaults during allocation validation.
+func WithSchedulerDeviceConfig(ref string) AMDGPUPluginOption {
+	return func(p *AMDGPUPlugin) {
+		p.schedulerDeviceConfig = ref
 	}
 }
 
@@ -1207,7 +1224,7 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 			// The annotation is not authenticated; reject an allocation
 			// granting more than the container's own limits before erasing it
 			// (erasing patches the API server and consumes the entry).
-			if err := p.validateContainerAllocation(&currentCtr, devreq); err != nil {
+			if err := p.validateContainerAllocation(ctx, &currentCtr, devreq); err != nil {
 				utils.PodAllocationFailed(nodename, current, NodeLockName)
 				return &pluginapi.AllocateResponse{}, err
 			}
@@ -1667,13 +1684,10 @@ func (p *AMDGPUPlugin) registeredMemoryMB(uuid string) (int64, bool) {
 }
 
 // validateContainerAllocation rejects a scheduler annotation that grants the
-// container more memory or compute than its own resource limits request
-// (HAMi #3078, #3041). The annotation is only proof of what the scheduler
-// wrote, and a forged one must not hand out more VRAM or CUs than the
-// container spec allows. AMD books Usedcores as a CU count rather than the
-// requested percentage, so each card's core limit is resolved through the
-// scheduler's AMD scoring before comparing.
-func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, allocated utils.ContainerDevices) error {
+// container more memory or compute than its own resource limits request (HAMi
+// #3078, #3041). The annotation is only proof of what the scheduler wrote, and
+// a forged one must not hand out more than the container spec allows.
+func (p *AMDGPUPlugin) validateContainerAllocation(ctx context.Context, ctr *corev1.Container, allocated utils.ContainerDevices) error {
 	// The scheduler always books memory. Zero or a negative value would slip
 	// under a greater-than limit check and read as a whole GPU.
 	for _, d := range allocated {
@@ -1681,7 +1695,8 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, alloca
 			return fmt.Errorf("container %s has an invalid allocation on device %s: memory %d MB, cores %d", ctr.Name, d.UUID, d.Usedmem, d.Usedcores)
 		}
 	}
-	req, err := hamiAMDDevice.GenerateResourceRequests(ctr)
+	hamiDevice := hamiAMD.InitAMDGPUDevice(p.schedulerAMDConfig(ctx))
+	req, err := hamiDevice.GenerateResourceRequests(ctr)
 	if err != nil {
 		return err
 	}
@@ -1694,17 +1709,28 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, alloca
 			Usedcores: int64(d.Usedcores),
 		})
 	}
-	// Memory is compared in the shared helper; cores stay vendor-encoded there
-	// because the annotation carries a CU count, so check them here.
+	// AMD books Usedcores as a CU count, not the requested percentage, so the
+	// shared helper compares only memory.
 	if err := device.ValidateContainerAllocation(ctr.Name, req, devs, p.registeredMemoryMB, device.CoresVendorEncoded); err != nil {
 		return err
 	}
+	if req.Coresreq == 0 {
+		return nil
+	}
 	for _, d := range allocated {
-		limit, ok := p.coreLimitCU(d.UUID, req)
-		if !ok {
+		info := p.lookupDevice(stripPartitionModeSuffix(d.UUID))
+		if info == nil {
 			continue
 		}
-		if int64(d.Usedcores) > limit {
+		// HAMi reads cuPerWGP as the float64 it decodes from JSON.
+		unit, _ := info.CustomInfo["cuPerWGP"].(int)
+		_, limit := hamiDevice.ScoringResources(&device.DeviceUsage{
+			Totalmem:   int64(info.Devmem),
+			Totalcore:  int64(info.Devcore),
+			CustomInfo: map[string]any{"cuPerWGP": float64(unit)},
+		}, req)
+		// 0 CUs would run without a mask, on every CU of the card.
+		if d.Usedcores == 0 || int64(d.Usedcores) > limit {
 			return fmt.Errorf("container %s is allocated %d CUs on device %s but requests %d%% of its cores (%d CUs)",
 				ctr.Name, d.Usedcores, d.UUID, req.Coresreq, limit)
 		}
@@ -1712,32 +1738,39 @@ func (p *AMDGPUPlugin) validateContainerAllocation(ctr *corev1.Container, alloca
 	return nil
 }
 
-// coreLimitCU returns the compute units HAMi's AMD Fit books for req on the
-// card behind uuid: the core percentage resolved to CUs, rounded up to whole
-// WGPs on RDNA, capped at the card's CU count. A UUID with a hard-partition
-// suffix resolves like registeredMemoryMB.
-func (p *AMDGPUPlugin) coreLimitCU(uuid string, req device.ContainerDeviceRequest) (int64, bool) {
-	d := p.lookupDevice(stripPartitionModeSuffix(uuid))
-	if d == nil || d.Devcore <= 0 {
-		return 0, false
+// schedulerAMDConfig returns hamiAMDConfig with the defaults the HAMi scheduler
+// applies to a container that names no memory or cores, read from its device
+// ConfigMap. When that is unreadable, such a container stays unbounded.
+func (p *AMDGPUPlugin) schedulerAMDConfig(ctx context.Context) hamiAMD.AMDConfig {
+	out := hamiAMDConfig
+	if p.schedulerDeviceConfig == "" || utils.GetClient() == nil {
+		return out
 	}
-	unit := 1
-	switch v := d.CustomInfo["cuPerWGP"].(type) {
-	case int:
-		unit = v
-	case float64:
-		unit = int(v)
+	namespace, name, ok := strings.Cut(p.schedulerDeviceConfig, "/")
+	if !ok || namespace == "" || name == "" {
+		glog.Warningf("scheduler device config %q is not namespace/name, ignoring", p.schedulerDeviceConfig)
+		return out
 	}
-	// ScoringResources reads cuPerWGP as float64 (the scheduler's copy went
-	// through JSON), while the plugin's map still holds the int it published.
-	usage := &device.DeviceUsage{
-		ID:         d.ID,
-		Totalmem:   int64(d.Devmem),
-		Totalcore:  int64(d.Devcore),
-		CustomInfo: map[string]any{"cuPerWGP": float64(unit)},
+	cm, err := utils.GetClient().CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		glog.Warningf("read scheduler device config %s: %v; not bounding by its defaults", p.schedulerDeviceConfig, err)
+		return out
 	}
-	_, cores := hamiAMDDevice.ScoringResources(usage, req)
-	return cores, true
+	var cfg struct {
+		AMD struct {
+			DefaultMemory  int64 `json:"defaultMemory"`
+			DefaultCores   int64 `json:"defaultCores"`
+			ComputeSharing bool  `json:"computeSharing"`
+		} `json:"amd"`
+	}
+	if err := yaml.Unmarshal([]byte(cm.Data["device-config.yaml"]), &cfg); err != nil {
+		glog.Warningf("parse scheduler device config %s: %v; not bounding by its defaults", p.schedulerDeviceConfig, err)
+		return out
+	}
+	out.DefaultMemory = cfg.AMD.DefaultMemory
+	out.DefaultCores = cfg.AMD.DefaultCores
+	out.ComputeSharing = cfg.AMD.ComputeSharing || cfg.AMD.DefaultCores <= 0
+	return out
 }
 
 // isWholeGPU reports whether every device in the request takes its full GPU.
@@ -2086,6 +2119,9 @@ type AMDGPULister struct {
 	// socket this pod's own mount namespace can see, used only when
 	// MuslFailClosed is set.
 	CtrPath, ContainerdSocket string
+	// SchedulerDeviceConfig is the namespace/name of the HAMi scheduler device
+	// ConfigMap read for its amd defaults; empty disables the lookup.
+	SchedulerDeviceConfig string
 }
 
 // GetResourceNamespace must return namespace (vendor ID) of implemented Lister. e.g. for
@@ -2136,6 +2172,7 @@ func (l *AMDGPULister) NewPlugin(resourceLastName string) dpm.PluginInterface {
 		WithDmemBackend(l.DmemBackend && dmemUsable()),
 		WithHipLogLevel(l.HipLogLevel),
 		WithMuslFailClosed(l.MuslFailClosed, l.CtrPath, l.ContainerdSocket),
+		WithSchedulerDeviceConfig(l.SchedulerDeviceConfig),
 	}
 	return NewAMDGPUPlugin(options...)
 }

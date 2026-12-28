@@ -116,7 +116,7 @@ func main() {
 	var splitCount int
 	var deviceMemoryScaling float64
 	var dmemBackend, muslFailClosed, reportNodeCapacity bool
-	var ctrPath, containerdSocket string
+	var ctrPath, containerdSocket, schedulerDeviceConfig string
 	flag.IntVar(&pulse, "pulse", 0, "time between health check polling in seconds.  Set to 0 to disable.")
 	flag.StringVar(&resourceNamingStrategy, "resource_naming_strategy", "single", "Resource strategy to be used: single or mixed")
 	flag.IntVar(&splitCount, "split_count", 0, "How many workloads may share one GPU (HAMi device Count). 0 picks it per GPU: 2 on gfx12, whose throughput collapses above about 2 sharers, otherwise 10.")
@@ -132,6 +132,7 @@ func main() {
 	flag.BoolVar(&muslFailClosed, "musl_fail_closed", false, "Refuse a sliced allocation whose image is not LD_AUDIT-compatible (musl, or statically linked), instead of silently running it unprotected. Requires the containerd socket and snapshotter data dir mounted with mountPropagation: HostToContainer (see Helm dp.muslFailClosed). Experimental; see Project-HAMi/amd-hami-core#3.")
 	flag.StringVar(&ctrPath, "ctr_path", "/usr/local/bin/ctr", "Path to the ctr binary inside this pod, used only when -musl_fail_closed is set.")
 	flag.StringVar(&containerdSocket, "containerd_socket", "/run/containerd/containerd.sock", "containerd socket path inside this pod, used only when -musl_fail_closed is set.")
+	flag.StringVar(&schedulerDeviceConfig, "scheduler_device_config", "kube-system/hami-scheduler-device", "Namespace/name of the HAMi scheduler device ConfigMap. Its amd defaults bound a container that sets no memory or core limit. Empty disables the lookup.")
 	// this is also needed to enable glog usage in dpm
 	flag.Parse()
 	strategy, err := ParseStrategy(resourceNamingStrategy)
@@ -156,18 +157,19 @@ func main() {
 	}
 
 	l := plugin.AMDGPULister{
-		ResUpdateChan:       make(chan dpm.PluginNameList),
-		Heartbeat:           make(chan bool),
-		AllocatorPolicy:     allocatorPolicy,
-		SplitCount:          splitCount,
-		ReportNodeCapacity:  reportNodeCapacity,
-		DeviceMemoryScaling: deviceMemoryScaling,
-		CDISpecDir:          cdiSpecDir,
-		DmemBackend:         dmemBackend,
-		HipLogLevel:         hipLogLevel,
-		MuslFailClosed:      muslFailClosed,
-		CtrPath:             ctrPath,
-		ContainerdSocket:    containerdSocket,
+		ResUpdateChan:         make(chan dpm.PluginNameList),
+		Heartbeat:             make(chan bool),
+		AllocatorPolicy:       allocatorPolicy,
+		SplitCount:            splitCount,
+		ReportNodeCapacity:    reportNodeCapacity,
+		DeviceMemoryScaling:   deviceMemoryScaling,
+		CDISpecDir:            cdiSpecDir,
+		DmemBackend:           dmemBackend,
+		HipLogLevel:           hipLogLevel,
+		MuslFailClosed:        muslFailClosed,
+		CtrPath:               ctrPath,
+		ContainerdSocket:      containerdSocket,
+		SchedulerDeviceConfig: schedulerDeviceConfig,
 	}
 	manager := dpm.NewManager(&l)
 

@@ -395,13 +395,15 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 		return rl
 	}
 	for _, tc := range []struct {
-		name          string
-		request       string
-		limits        corev1.ResourceList
-		customInfo    map[string]any
-		wantErr       string
-		wantMask      string
-		wantMemoryEnv string
+		name                string
+		request             string
+		limits              corev1.ResourceList
+		customInfo          map[string]any
+		schedulerConfigRef  string
+		schedulerConfigYAML string
+		wantErr             string
+		wantMask            string
+		wantMemoryEnv       string
 	}{
 		{
 			// A forged annotation takes the whole card's memory while the
@@ -454,11 +456,11 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 		{
 			// 10% of 32 CUs is 3.2, which the scheduler rounds up to a whole
 			// WGP of 2 CUs: 4 CUs, not 3.
-			name:          "WGP rounding is applied to the core limit",
-			request:       "uuid-a,AMDGPU,4096,5:;",
-			limits:        limits("amd.com/gpu", "1", "amd.com/gpumem", "4096", "amd.com/gpucores", "10"),
-			customInfo:    map[string]any{"cuPerWGP": 2},
-			wantErr:       "is allocated 5 CUs on device uuid-a but requests 10% of its cores (4 CUs)",
+			name:       "WGP rounding is applied to the core limit",
+			request:    "uuid-a,AMDGPU,4096,5:;",
+			limits:     limits("amd.com/gpu", "1", "amd.com/gpumem", "4096", "amd.com/gpucores", "10"),
+			customInfo: map[string]any{"cuPerWGP": 2},
+			wantErr:    "is allocated 5 CUs on device uuid-a but requests 10% of its cores (4 CUs)",
 		},
 		{
 			name:          "WGP-rounded CU count passes",
@@ -475,6 +477,89 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 			limits:        limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
 			wantMask:      "0:0-31",
 			wantMemoryEnv: "4096m",
+		},
+		{
+			// 0 CUs would run without a mask, on every CU of the card.
+			name:    "zero cores with a core request is rejected",
+			request: "uuid-a,AMDGPU,4096,0:;",
+			limits:  limits("amd.com/gpu", "1", "amd.com/gpumem", "4096", "amd.com/gpucores", "25"),
+			wantErr: "is allocated 0 CUs on device uuid-a but requests 25% of its cores (8 CUs)",
+		},
+		{
+			name:                "cores above scheduler defaultCores are rejected",
+			request:             "uuid-a,AMDGPU,4096,32:;",
+			limits:              limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultCores: 50\n",
+			wantErr:             "requests 50% of its cores (16 CUs)",
+		},
+		{
+			name:                "core limit wins over scheduler defaultCores",
+			request:             "uuid-a,AMDGPU,4096,32:;",
+			limits:              limits("amd.com/gpu", "1", "amd.com/gpumem", "4096", "amd.com/gpucores", "100"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultCores: 50\n",
+			wantMask:            "0:0-31",
+			wantMemoryEnv:       "4096m",
+		},
+		{
+			// Compute sharing takes precedence over defaultCores and books 0 CUs.
+			name:                "zero cores with compute sharing pass",
+			request:             "uuid-a,AMDGPU,4096,0:;",
+			limits:              limits("amd.com/gpu", "1", "amd.com/gpumem", "4096"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultCores: 50\n  computeSharing: true\n",
+			wantMemoryEnv:       "4096m",
+		},
+		{
+			// The container names no memory resource, so the scheduler books
+			// amd.defaultMemory from its device ConfigMap.
+			name:                "allocation above scheduler defaultMemory is rejected",
+			request:             "uuid-a,AMDGPU,16304,0:;",
+			limits:              limits("amd.com/gpu", "1"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultMemory: 4096\n",
+			wantErr:             "is allocated 16304 MB on device uuid-a but requests 4096 MB",
+		},
+		{
+			name:                "allocation at scheduler defaultMemory passes",
+			request:             "uuid-a,AMDGPU,4096,0:;",
+			limits:              limits("amd.com/gpu", "1"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultMemory: 4096\n",
+			wantMemoryEnv:       "4096m",
+		},
+		{
+			name:                "memory limit wins over scheduler defaultMemory",
+			request:             "uuid-a,AMDGPU,8192,0:;",
+			limits:              limits("amd.com/gpu", "1", "amd.com/gpumem", "8192"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultMemory: 4096\n",
+			wantMemoryEnv:       "8192m",
+		},
+		{
+			// An explicit gpumem: 0 requests the whole card, so defaultMemory
+			// does not apply.
+			name:                "explicit zero memory ignores scheduler defaultMemory",
+			request:             "uuid-a,AMDGPU,16304,0:;",
+			limits:              limits("amd.com/gpu", "1", "amd.com/gpumem", "0"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultMemory: 4096\n",
+		},
+		{
+			name:                "zero defaultMemory allows the whole card",
+			request:             "uuid-a,AMDGPU,16304,0:;",
+			limits:              limits("amd.com/gpu", "1"),
+			schedulerConfigRef:  "kube-system/hami-scheduler-device",
+			schedulerConfigYAML: "amd:\n  defaultMemory: 0\n",
+		},
+		{
+			// A missing ConfigMap must not fail Allocate; the container
+			// stays unbounded.
+			name:               "missing scheduler config does not reject",
+			request:            "uuid-a,AMDGPU,16304,0:;",
+			limits:             limits("amd.com/gpu", "1"),
+			schedulerConfigRef: "kube-system/hami-scheduler-device",
 		},
 		{
 			// DecodeContainerDevices accepts negative numbers; they must not
@@ -521,17 +606,27 @@ func TestAllocateValidatesAnnotationAgainstLimits(t *testing.T) {
 				utils.NodeLockKey: time.Now().Format(time.RFC3339) + ",ns,p",
 			}}}
 			cs := fake.NewSimpleClientset(node, pod)
+			if tc.schedulerConfigYAML != "" {
+				cm := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "hami-scheduler-device", Namespace: "kube-system"},
+					Data:       map[string]string{"device-config.yaml": tc.schedulerConfigYAML},
+				}
+				if _, err := cs.CoreV1().ConfigMaps("kube-system").Create(context.Background(), cm, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			old := utils.KubeClient
 			t.Cleanup(func() { utils.KubeClient = old })
 			utils.KubeClient = cs
 			t.Setenv(utils.NodeNameEnvName, "n")
 
 			p := &AMDGPUPlugin{
-				AMDGPUs:              map[string]map[string]interface{}{"0000:06:00.0": {"card": 1, "renderD": 129}},
-				amdSMIUUIDToTopology: map[string]string{"uuid-a": "0000:06:00.0"},
-				amdSMIUUIDToROCrUUID: map[string]string{"uuid-a": "GPU-1"},
-				bdfToROCrUUID:        map[string]string{"0000:06:00.0": "GPU-1"},
-				deviceCache:          []*utils.DeviceInfo{{ID: "uuid-a", Devcore: 32, Devmem: 16304, CustomInfo: tc.customInfo}},
+				AMDGPUs:               map[string]map[string]interface{}{"0000:06:00.0": {"card": 1, "renderD": 129}},
+				amdSMIUUIDToTopology:  map[string]string{"uuid-a": "0000:06:00.0"},
+				amdSMIUUIDToROCrUUID:  map[string]string{"uuid-a": "GPU-1"},
+				bdfToROCrUUID:         map[string]string{"0000:06:00.0": "GPU-1"},
+				deviceCache:           []*utils.DeviceInfo{{ID: "uuid-a", Devcore: 32, Devmem: 16304, CustomInfo: tc.customInfo}},
+				schedulerDeviceConfig: tc.schedulerConfigRef,
 			}
 			resp, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{
 				ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"0000:06:00.0#0"}}},
