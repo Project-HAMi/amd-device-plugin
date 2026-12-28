@@ -77,6 +77,12 @@ dp:
   hookInstaller:
     enabled: true
   resources: {}
+  # HAMi scheduler device ConfigMap (release <name>-device) whose amd.defaultMemory
+  # bounds validation of containers that set no memory limit. Empty name disables
+  # the lookup.
+  schedulerDeviceConfig:
+    namespace: kube-system
+    name: hami-scheduler-device
   # Set daemonsets updateStrategy for device plugin
   updateStrategy:
     type: RollingUpdate

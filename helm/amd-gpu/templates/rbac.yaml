@@ -22,6 +22,14 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "patch"{{ if .Values.monitor.enabled }}, "watch"{{ end }}]
+  {{- if .Values.dp.schedulerDeviceConfig.name }}
+  # amd.defaultMemory from the HAMi scheduler device ConfigMap bounds
+  # validation of containers that set no memory limit.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["{{ .Values.dp.schedulerDeviceConfig.name }}"]
+    verbs: ["get"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
