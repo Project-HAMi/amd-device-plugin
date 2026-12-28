@@ -48,7 +48,7 @@ COPY amd-hami-core/ /build/amd-hami-core/
 RUN cd /build/amd-hami-core && make -f Makefile.hip clean all
 
 
-FROM registry.access.redhat.com/ubi9/ubi-init:9.9@sha256:a70de0e7d0b0de57760d48e203d6ac0c2ed7d623ade2db6f4fc55d33429986f4
+FROM registry.access.redhat.com/ubi9/ubi-init:9.9@sha256:369b1cbb5a2aa6915d1378db9a27cf57a4899287feff21e0e2ea5a928c6fe802
 LABEL \
     name="amd-k8s-device-plugin" \
     maintainer="Project-HAMi maintainers" \
