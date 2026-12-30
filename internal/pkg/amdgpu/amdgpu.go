@@ -241,16 +241,31 @@ func readPartition(file string) (string, error) {
 // GetAMDGPUs return a map of AMD GPU on a node identified by the part of the pci address
 // sysfsRoot overrides /sys for tests that discover from a captured tree.
 func GetAMDGPUs(sysfsRoot ...string) map[string]map[string]interface{} {
+	return getAMDGPUs(false, sysfsRoot...)
+}
+
+// GetPluginGPUs includes DXG devices alongside the native GPUs used by the labeller.
+func GetPluginGPUs(sysfsRoot ...string) map[string]map[string]interface{} {
+	return getAMDGPUs(true, sysfsRoot...)
+}
+
+func getAMDGPUs(includeDXG bool, sysfsRoot ...string) map[string]map[string]interface{} {
 	root := "/sys"
 	if len(sysfsRoot) == 1 {
 		root = sysfsRoot[0]
 	}
-	if _, err := os.Stat(filepath.Join(root, "module/amdgpu/drivers/")); err != nil {
+	// A captured sysfs tree must never probe the host GPU.
+	dxg := includeDXG && root == "/sys" && DXGAvailable()
+	if _, err := os.Stat(filepath.Join(root, "module/amdgpu/drivers/")); err != nil && !dxg {
 		glog.Fatalf("amdgpu driver unavailable. exiting with exit code 2. error: %s", err)
 	}
 
 	kfd := filepath.Join(root, "class/kfd/kfd")
-	return withoutExcluded(discoverGPUs(root, GetDevIdsFromTopology(kfd), GetNodeIdsFromTopology(kfd)), excluded)
+	gpus := discoverGPUs(root, GetDevIdsFromTopology(kfd), GetNodeIdsFromTopology(kfd))
+	if dxg && !slices.Contains(excluded, DXGBDF) {
+		discoverDXG(gpus)
+	}
+	return withoutExcluded(gpus, excluded)
 }
 
 // excluded lists GPUs the plugin leaves out: PCI BDFs ("0000:06:00.0") or DRM cards ("card1").

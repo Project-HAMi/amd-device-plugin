@@ -53,7 +53,7 @@ func ParseStrategy(s string) (ResourceNamingStrategy, error) {
 }
 
 func getResourceList(resourceNamingStrategy ResourceNamingStrategy) ([]string, error) {
-	return resourceNames(resourceNamingStrategy, amdgpu.GetAMDGPUs()), nil
+	return resourceNames(resourceNamingStrategy, amdgpu.GetPluginGPUs()), nil
 }
 
 func resourceNames(resourceNamingStrategy ResourceNamingStrategy, gpus map[string]map[string]interface{}) []string {
@@ -185,8 +185,9 @@ func main() {
 
 	go func() {
 		// /sys/class/kfd only exists if ROCm kernel/driver is installed
+		// WSL can expose /dev/dxg independently of KFD.
 		var path = "/sys/class/kfd"
-		if _, err := os.Stat(path); err == nil {
+		if _, err := os.Stat(path); err == nil || amdgpu.DXGAvailable() {
 			resources, err := getResourceList(strategy)
 			if err != nil {
 				glog.Errorf("Error occurred: %v", err)

@@ -117,16 +117,15 @@ func scaledMemory(mib int32) int32 {
 	return int32(float64(mib) * memoryScaling)
 }
 
-// splitCountFor returns how many workloads may share the GPU at a KFD node.
+// splitCountFor returns how many workloads may share the GPU at a KFD or DXG node.
 // gfx12 has only 2 CP pipes for user compute queues, so more than about 2
 // processes per GPU collapse each other's throughput (see README); other
 // GPUs keep the long-standing default of 10.
-func splitCountFor(topoNodesDir string, nodeId int) int {
+func splitCountFor(topoNodesDir string, gpu map[string]interface{}) int {
 	if splitCount > 0 {
 		return splitCount
 	}
-	v, err := amdgpu.ParseTopologyProperties(filepath.Join(topoNodesDir, strconv.Itoa(nodeId), "properties"), gfxVersionRe)
-	if err == nil && v >= 120000 {
+	if gfxVersion(topoNodesDir, gpu) >= 120000 {
 		return 2
 	}
 	return 10
@@ -374,7 +373,7 @@ func (p *AMDGPUPlugin) Start() error {
 	// reads the hardware mode. Busy GPUs fail and keep their current mode.
 	if p.operatingMode == "partition" && p.computePartition != "" {
 		var bdfs []string
-		for _, deviceData := range amdgpu.GetAMDGPUs(p.sysRoot()) {
+		for _, deviceData := range amdgpu.GetPluginGPUs(p.sysRoot()) {
 			bdf, _ := deviceData["devID"].(string)
 			current, _ := deviceData["computePartitionType"].(string)
 			if fixed, _ := deviceData["computePartitionFixed"].(bool); fixed {
@@ -551,8 +550,7 @@ func (p *AMDGPUPlugin) kubeletIDs(key string, deviceData map[string]interface{})
 	if t := p.hardPartitionType(deviceData); t != "" {
 		return []string{key + "#" + t}
 	}
-	nodeId, _ := deviceData["nodeId"].(int)
-	ids := make([]string, splitCountFor(p.kfdNodesDir(), nodeId))
+	ids := make([]string, splitCountFor(p.kfdNodesDir(), deviceData))
 	for i := range ids {
 		ids[i] = fmt.Sprintf("%s#%d", key, i)
 	}
@@ -588,7 +586,7 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 	if partitionProfileLookup == nil {
 		partitionProfileLookup = amdsmi.GetAMDGPUPartitionProfiles
 	}
-	gpus := amdgpu.GetAMDGPUs(p.sysRoot())
+	gpus := amdgpu.GetPluginGPUs(p.sysRoot())
 
 	// Whole-GPU capacity is read once per GPU through libdrm. XCP partitions
 	// share their parent's PCI BDF and get an even share of that capacity.
@@ -596,6 +594,10 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 	for key, deviceData := range gpus {
 		bdf, _ := deviceData["devID"].(string)
 		if strings.HasPrefix(key, "amdgpu_xcp_") || bdf == "" {
+			continue
+		}
+		if info, ok := deviceData["dxg"].(amdgpu.DXGInfo); ok {
+			capacityByBDF[bdf] = info.DeviceCapacity
 			continue
 		}
 		card, _ := deviceData["card"].(int)
@@ -614,7 +616,7 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 	// SR-IOV virtual functions.
 	bdfs := make([]string, 0, len(gpus))
 	for _, deviceData := range gpus {
-		if bdf, ok := deviceData["devID"].(string); ok {
+		if bdf, ok := deviceData["devID"].(string); ok && deviceData["dxg"] == nil {
 			bdfs = append(bdfs, bdf)
 		}
 	}
@@ -630,6 +632,11 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 	amdSMIProductNames, err := nameLookup(bdfs)
 	if err != nil {
 		glog.Warningf("AMD SMI product-name lookup incomplete; using amd-gpu where necessary: %v", err)
+	}
+	// WSL has no AMD SMI device. Reuse the ROCDXG snapshot from discovery.
+	if info, ok := gpus[amdgpu.DXGBDF]["dxg"].(amdgpu.DXGInfo); ok {
+		amdSMIUUIDs[amdgpu.DXGBDF] = amdgpu.DXGUUID
+		amdSMIProductNames[amdgpu.DXGBDF] = info.ProductName
 	}
 	var memoryPartitions map[string]string
 	var partitionProfiles map[string][]amdsmi.PartitionProfile
@@ -689,7 +696,9 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 			continue
 		}
 		rocrUUID := rocrUUIDs[renderD]
-		if rocrUUID == "" {
+		if deviceData["dxg"] != nil {
+			rocrUUID = "" // DXG always uses container-local index 0.
+		} else if rocrUUID == "" {
 			// APUs report KFD unique_id 0; Allocate addresses them by index.
 			glog.Warningf("GPU %s has no ROCr UUID for renderD%d; using its container-local index", key, renderD)
 		}
@@ -722,7 +731,7 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 		bdfToROCr[key] = rocrUUID
 
 		nodeId, _ := deviceData["nodeId"].(int)
-		customInfo := deviceCustomInfo(key, p.kfdNodesDir(), nodeId)
+		customInfo := deviceCustomInfo(key, p.kfdNodesDir(), deviceData)
 		customInfo["pciBDF"] = pciBDFByDevID[bdf]
 		if strings.HasPrefix(key, "amdgpu_xcp_") {
 			memoryPartitionType, _ := deviceData["memoryPartitionType"].(string)
@@ -743,7 +752,7 @@ func (p *AMDGPUPlugin) getAPIDevices() []*utils.DeviceInfo {
 		info := &utils.DeviceInfo{
 			ID:           infoID,
 			Index:        uint(card),
-			Count:        int32(splitCountFor(p.kfdNodesDir(), nodeId)),
+			Count:        int32(splitCountFor(p.kfdNodesDir(), deviceData)),
 			Devmem:       scaledMemory(capacity.VRAMMiB),
 			Devcore:      capacity.CUCount,
 			Type:         deviceType,
@@ -841,7 +850,7 @@ func (p *AMDGPUPlugin) WatchAndRegister() {
 }
 
 func (p *AMDGPUPlugin) getDevices() []*allocator.Device {
-	devices := amdgpu.GetAMDGPUs(p.sysRoot())
+	devices := amdgpu.GetPluginGPUs(p.sysRoot())
 	parents := xcpParents(devices)
 	var deviceList []*allocator.Device
 	for id, deviceData := range devices {
@@ -890,7 +899,7 @@ func (p *AMDGPUPlugin) PreStartContainer(ctx context.Context, r *pluginapi.PreSt
 // Whenever a Device state change or a Device disappears, ListAndWatch
 // returns the new list
 func (p *AMDGPUPlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin_ListAndWatchServer) error {
-	gpus := amdgpu.GetAMDGPUs(p.sysRoot())
+	gpus := amdgpu.GetPluginGPUs(p.sysRoot())
 	glog.Infof("Found %d AMDGPUs", len(gpus))
 	p.mu.Lock()
 	p.AMDGPUs = gpus
@@ -988,7 +997,11 @@ func (p *AMDGPUPlugin) markNonFunctional(devs []*pluginapi.Device, functional fu
 		f, seen := ok[id]
 		if !seen {
 			card, known := gpus[id]["card"].(int)
-			f = known && functional(fmt.Sprintf("card%d", card))
+			if gpus[id]["dxg"] != nil {
+				f = amdgpu.DXGAvailable()
+			} else {
+				f = known && functional(fmt.Sprintf("card%d", card))
+			}
 			ok[id] = f
 		}
 		if !f {
@@ -1092,8 +1105,7 @@ func (p *AMDGPUPlugin) gpuIndexOfSlot(i int) int {
 		return -1
 	}
 	for idx, bdf := range sortedBDFs {
-		nodeId, _ := gpus[bdf]["nodeId"].(int)
-		n := splitCountFor(p.kfdNodesDir(), nodeId)
+		n := splitCountFor(p.kfdNodesDir(), gpus[bdf])
 		if i < n {
 			return idx
 		}
@@ -1134,6 +1146,21 @@ func (p *AMDGPUPlugin) rocrUUIDFromAllocationUUID(uuid string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("no ROCr UUID for device id %q", uuid)
+}
+
+func addDXGDevices(car *pluginapi.ContainerAllocateResponse, cdi bool) {
+	car.Envs["HSA_ENABLE_DXG_DETECTION"] = "1"
+	hostDir := "/usr/lib" + amdgpu.DXCoreSubdir() + "/"
+	for _, lib := range []string{"libdxcore.so", "libd3d12.so", "libd3d12core.so"} {
+		car.Mounts = append(car.Mounts, &pluginapi.Mount{
+			ContainerPath: "/usr/lib/" + lib, HostPath: hostDir + lib, ReadOnly: true,
+		})
+	}
+	if cdi {
+		car.CdiDevices = []*pluginapi.CDIDevice{{Name: cdiKind + "=dxg"}}
+	} else {
+		car.Devices = []*pluginapi.DeviceSpec{{HostPath: "/dev/dxg", ContainerPath: "/dev/dxg", Permissions: "rw"}}
+	}
 }
 
 // Allocate is called during container creation so that the Device
@@ -1205,7 +1232,8 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 	slicedCU := false
 	for idx := range r.ContainerRequests {
 		currentCtr, devreq, err := utils.GetNextDeviceRequest("amd", *current)
-		if err != nil || len(devreq) != len(r.ContainerRequests[idx].DevicesIds) {
+		fromScheduler := err == nil && len(devreq) == len(r.ContainerRequests[idx].DevicesIds)
+		if !fromScheduler {
 			// An annotation that does not match the request must not turn into
 			// whole GPUs without a limit.
 			if _, ok := current.Annotations[utils.DeviceToAllocate]; ok {
@@ -1228,11 +1256,6 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 				utils.PodAllocationFailed(nodename, current, NodeLockName)
 				return &pluginapi.AllocateResponse{}, err
 			}
-			err = utils.EraseNextDeviceTypeFromAnnotation("amd", *current)
-			if err != nil {
-				utils.PodAllocationFailed(nodename, current, NodeLockName)
-				return &pluginapi.AllocateResponse{}, err
-			}
 		}
 
 		car := pluginapi.ContainerAllocateResponse{
@@ -1242,19 +1265,25 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 		renderMinors := make([]int, 0, len(devreq))
 
 		// KFD + DRI from annotation UUID topology; with CDI the spec carries them.
-		if cdiSpecDir == "" {
-			car.Devices = append(car.Devices, &pluginapi.DeviceSpec{
-				HostPath:      "/dev/kfd",
-				ContainerPath: "/dev/kfd",
-				Permissions:   "rw",
-			})
-		}
-		for _, d := range devreq {
+		// DXG allocations use /dev/dxg instead.
+		for i, d := range devreq {
 			glog.Infof("Allocating device from annotation UUID: %s", d.UUID)
 			deviceData, topoErr := p.deviceDataFromAllocationUUID(d.UUID)
 			if topoErr != nil {
 				utils.PodAllocationFailed(nodename, current, NodeLockName)
 				return &pluginapi.AllocateResponse{}, topoErr
+			}
+			if deviceData["dxg"] != nil {
+				// ROCr selects one driver per process. Only DXG index 0 is exposed.
+				if len(devreq) != 1 {
+					if trackedPod {
+						utils.PodAllocationFailed(nodename, current, NodeLockName)
+					}
+					return nil, errors.New("a DXG GPU must be the only GPU in its container")
+				}
+				addDXGDevices(&car, cdiSpecDir != "")
+				rocrVisibleDevices = append(rocrVisibleDevices, "0")
+				continue
 			}
 			cardMinor, cok := deviceData["card"].(int)
 			renderMinor, rok := deviceData["renderD"].(int)
@@ -1273,6 +1302,11 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 				car.CdiDevices = append(car.CdiDevices, &pluginapi.CDIDevice{Name: cdiDeviceName(cardMinor)})
 				continue
 			}
+			if i == 0 {
+				car.Devices = append(car.Devices, &pluginapi.DeviceSpec{
+					HostPath: "/dev/kfd", ContainerPath: "/dev/kfd", Permissions: "rw",
+				})
+			}
 			for _, pair := range []struct {
 				kind  string
 				minor int
@@ -1286,6 +1320,14 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 					ContainerPath: devpath,
 					Permissions:   "rw",
 				})
+			}
+		}
+
+		if fromScheduler {
+			err = utils.EraseNextDeviceTypeFromAnnotation("amd", *current)
+			if err != nil {
+				utils.PodAllocationFailed(nodename, current, NodeLockName)
+				return &pluginapi.AllocateResponse{}, err
 			}
 		}
 
@@ -1552,6 +1594,9 @@ func (p *AMDGPUPlugin) dmemRegion(uuid string) (string, bool) {
 		glog.Warningf("dmem: resolve topology for %s: %v", uuid, err)
 		return "", false
 	}
+	if deviceData["dxg"] != nil {
+		return "", false
+	}
 	bdf, ok := deviceData["devID"].(string)
 	if !ok || bdf == "" {
 		glog.Warningf("dmem: missing PCI BDF for %s", uuid)
@@ -1803,35 +1848,47 @@ func (p *AMDGPUPlugin) cuMaskUnit(uuid, topoNodesDir string) int {
 	if err != nil {
 		return 1
 	}
-	nodeId, _ := data["nodeId"].(int)
-	return cuPerWGP(topoNodesDir, nodeId)
+	return cuPerWGP(topoNodesDir, data)
 }
 
 // deviceCustomInfo builds the custominfo published for a GPU. The scheduler
 // rounds core requests to cuPerWGP so it accounts the whole WGPs Allocate
 // hands out.
-func deviceCustomInfo(bdf, topoNodesDir string, nodeId int) map[string]any {
+func deviceCustomInfo(bdf, topoNodesDir string, gpu map[string]interface{}) map[string]any {
 	// bdf is the standard PCI BDF spelling (domain:bus:device.function).
 	// The KFD topology bdf uses a fourth colon-separated component.
-	info := map[string]any{"pciBDF": strings.ToLower(bdf), "cuPerWGP": cuPerWGP(topoNodesDir, nodeId)}
-	if q, ok := computeQueues(topoNodesDir, nodeId); ok {
+	info := map[string]any{"pciBDF": strings.ToLower(bdf), "cuPerWGP": cuPerWGP(topoNodesDir, gpu)}
+	if q, ok := computeQueues(topoNodesDir, gpu); ok {
 		info["computeQueues"] = q
 	}
 	return info
 }
 
-// cuPerWGP reads the CU mask granularity of a KFD node: 2 on gfx10 and later.
-func cuPerWGP(topoNodesDir string, nodeId int) int {
-	v, err := amdgpu.ParseTopologyProperties(filepath.Join(topoNodesDir, strconv.Itoa(nodeId), "properties"), gfxVersionRe)
-	if err == nil && v >= 100000 {
+// DXG exposes the same architecture through ROCDXG without a KFD node.
+func gfxVersion(topoNodesDir string, gpu map[string]interface{}) int64 {
+	if dxg, ok := gpu["dxg"].(amdgpu.DXGInfo); ok {
+		return dxg.GFXVersion
+	}
+	nodeId, _ := gpu["nodeId"].(int)
+	v, _ := amdgpu.ParseTopologyProperties(filepath.Join(topoNodesDir, strconv.Itoa(nodeId), "properties"), gfxVersionRe)
+	return v
+}
+
+// cuPerWGP returns the CU mask granularity: 2 on gfx10 and later.
+func cuPerWGP(topoNodesDir string, gpu map[string]interface{}) int {
+	if gfxVersion(topoNodesDir, gpu) >= 100000 {
 		return 2
 	}
 	return 1
 }
 
-// computeQueues returns the user compute queue (HQD) slots KFD reports for a
+// computeQueues returns the user compute queue (HQD) slots reported for a
 // GPU node. Processes sharing a GPU beyond these slots contend for dispatch.
-func computeQueues(topoNodesDir string, nodeId int) (int64, bool) {
+func computeQueues(topoNodesDir string, gpu map[string]interface{}) (int64, bool) {
+	if dxg, ok := gpu["dxg"].(amdgpu.DXGInfo); ok {
+		return dxg.ComputeQueues, dxg.ComputeQueues > 0
+	}
+	nodeId, _ := gpu["nodeId"].(int)
 	q, err := amdgpu.ParseTopologyProperties(filepath.Join(topoNodesDir, strconv.Itoa(nodeId), "properties"), cpQueuesRe)
 	return q, err == nil && q > 0
 }

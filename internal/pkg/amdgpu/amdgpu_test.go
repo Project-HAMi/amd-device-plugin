@@ -665,3 +665,18 @@ func TestInstinctProductName(t *testing.T) {
 		}
 	}
 }
+
+func TestAddDXG(t *testing.T) {
+	const native = "0000:06:00.0"
+	gpus := map[string]map[string]interface{}{native: {"card": 0, "renderD": 128, "devID": native}}
+	addDXG(gpus, DXGInfo{DeviceCapacity: DeviceCapacity{CUCount: 8, VRAMMiB: 1024}})
+	if len(gpus) != 2 || gpus[DXGBDF]["card"] != 1 || gpus[DXGBDF]["renderD"] != 129 || gpus[DXGBDF]["dxg"].(DXGInfo).VRAMMiB != 1024 {
+		t.Fatal(gpus)
+	}
+	if kept := withoutExcluded(gpus, []string{"card0"}); len(kept) != 1 || kept[DXGBDF] == nil {
+		t.Fatal(kept)
+	}
+	if kept := withoutExcluded(gpus, []string{DXGBDF}); len(kept) != 1 || kept[native] == nil {
+		t.Fatal(kept)
+	}
+}
