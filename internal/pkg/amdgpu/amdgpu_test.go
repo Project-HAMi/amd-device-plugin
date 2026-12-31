@@ -510,6 +510,15 @@ func TestDiscoverGPUsResetsPerGPU(t *testing.T) {
 	if d := devs["amdgpu_xcp_2"]; d["devID"] != "0000:03:00:0" || d["nodeId"] != 2 || d["card"] != 0 {
 		t.Errorf("partition: %v", d)
 	}
+
+	// The partitions of a GPU without a NUMA node stay
+	if err := os.WriteFile(filepath.Join(root, pci, "0000:03:00.0", "numa_node"), []byte("-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devs = discoverGPUs(root, map[int]string{128: "0000:03:00:0", 129: "0000:03:00:0"}, map[int]int{128: 1, 129: 2})
+	if d := devs["amdgpu_xcp_2"]; d == nil || d["numaNode"] != -1 {
+		t.Errorf("partition of a GPU without a NUMA node: %v", d)
+	}
 }
 
 func TestNewDeviceCapacityRejectsZeroCUs(t *testing.T) {

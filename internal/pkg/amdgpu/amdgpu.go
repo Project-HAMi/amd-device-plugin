@@ -369,17 +369,17 @@ func discoverGPUs(sysRoot string, renderDevIds map[int]string, renderNodeIds map
 		// take the partition types from the real GPU or another partition with the same devID
 		computePartitionType, memoryPartitionType := "", ""
 		partitionFixed := false
-		numaNode := -1
+		numaNode, found := -1, false // -1 is also what a GPU without a NUMA node reports
 		for _, device := range devices {
 			if device["devID"] == devID && device["computePartitionType"].(string) != "" && device["memoryPartitionType"].(string) != "" {
 				computePartitionType = device["computePartitionType"].(string)
 				memoryPartitionType = device["memoryPartitionType"].(string)
 				partitionFixed, _ = device["computePartitionFixed"].(bool)
-				numaNode = device["numaNode"].(int)
+				numaNode, found = device["numaNode"].(int), true
 				break
 			}
 		}
-		if numaNode == -1 {
+		if !found {
 			continue
 		}
 		devices[filepath.Base(path)] = map[string]interface{}{"card": card, "renderD": renderD, "devID": devID, "computePartitionType": computePartitionType, "computePartitionFixed": partitionFixed, "memoryPartitionType": memoryPartitionType, "numaNode": numaNode, "nodeId": renderNodeIds[renderD]}
