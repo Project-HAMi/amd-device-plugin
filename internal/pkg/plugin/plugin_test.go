@@ -1286,6 +1286,14 @@ func TestAllocatePerGPUMemoryLimit(t *testing.T) {
 	}
 }
 
+// Containers may mount the same /tmp, so each one names its own shared region.
+func TestAllocateSharedRegion(t *testing.T) {
+	want := "/tmp/hipdevshr-uid-c.cache"
+	if got := allocateTwoGPUSlice(t)["HIP_DEVICE_MEMORY_SHARED_CACHE"]; got != want {
+		t.Errorf("HIP_DEVICE_MEMORY_SHARED_CACHE = %q, want %q", got, want)
+	}
+}
+
 // Above 1 the registered memory is scaled and pods get managed memory.
 func TestAllocateOversubscribe(t *testing.T) {
 	old := memoryScaling
@@ -1299,7 +1307,7 @@ func TestAllocateOversubscribe(t *testing.T) {
 func allocateTwoGPUSlice(t *testing.T) map[string]string {
 	t.Helper()
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Annotations: map[string]string{
+		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", UID: "uid", Annotations: map[string]string{
 			utils.BindTimeAnnotations:     "1",
 			utils.AssignedNodeAnnotations: "n",
 			utils.DeviceBindPhase:         utils.DeviceBindAllocating,

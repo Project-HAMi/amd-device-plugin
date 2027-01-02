@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -97,7 +98,22 @@ func resourceNames(resourceNamingStrategy ResourceNamingStrategy, gpus map[strin
 	return resources
 }
 
+// countGPUs returns how many GPUs the amdgpu driver has set up.
+func countGPUs(sysfsRoot string) int {
+	renderNodes, _ := filepath.Glob(filepath.Join(sysfsRoot, "module/amdgpu/drivers/pci:amdgpu/*/drm/renderD*"))
+	return len(renderNodes)
+}
+
+// waitForMoreGPUs returns once the driver has set up more GPUs than known.
+func waitForMoreGPUs(sysfsRoot string, known int, interval time.Duration) {
+	for countGPUs(sysfsRoot) <= known {
+		time.Sleep(interval)
+	}
+}
+
 func main() {
+	gpusAtStart := countGPUs("/sys")
+
 	versions := [...]string{
 		"AMD GPU device plugin for Kubernetes",
 		fmt.Sprintf("%s version %s", os.Args[0], gitDescribe),
@@ -199,6 +215,15 @@ func main() {
 				glog.Errorf("clear the stale GPU registration: %v", err)
 			}
 		}
+	}()
+
+	// The device nodes in this container are those from its start, so GPUs of a
+	// driver that loads later need a new container.
+	go func() {
+		waitForMoreGPUs("/sys", gpusAtStart, 10*time.Second)
+		glog.Info("the amdgpu driver set up more GPUs, restarting to serve them")
+		glog.Flush()
+		os.Exit(0)
 	}()
 	manager.Run()
 

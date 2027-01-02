@@ -1449,6 +1449,8 @@ func (p *AMDGPUPlugin) Allocate(ctx context.Context, r *pluginapi.AllocateReques
 					for i, d := range devreq {
 						car.Envs[fmt.Sprintf("HIP_DEVICE_MEMORY_LIMIT_%d", i)] = fmt.Sprintf("%vm", d.Usedmem)
 					}
+					// Containers that mount the same /tmp must not share limits and usage.
+					car.Envs["HIP_DEVICE_MEMORY_SHARED_CACHE"] = fmt.Sprintf("/tmp/hipdevshr-%s-%s.cache", current.UID, currentCtr.Name)
 					car.Envs["LD_AUDIT"] = "/usr/local/vgpu/libamvgpu.so"
 					if p.hipLogLevel > 0 {
 						car.Envs["LIBHIP_LOG_LEVEL"] = strconv.Itoa(p.hipLogLevel)
