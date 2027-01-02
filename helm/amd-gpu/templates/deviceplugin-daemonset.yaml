@@ -74,6 +74,12 @@ spec:
               mountPath: /sys
             - name: health
               mountPath: /var/lib/amd-metrics-exporter/
+            {{- if .Values.dp.dxg.enabled }}
+            # WSL exposes DXCore in /usr/lib/wsl/lib or directly in /usr/lib.
+            - name: dxcore
+              mountPath: /opt/dxcore
+              readOnly: true
+            {{- end }}
             {{- if .Values.dp.cdi.enabled }}
             - name: cdi
               mountPath: {{ .Values.dp.cdi.specDir | quote }}
@@ -112,6 +118,12 @@ spec:
           hostPath:
             path: /var/lib/amd-metrics-exporter/
             type: DirectoryOrCreate
+        {{- if .Values.dp.dxg.enabled }}
+        - name: dxcore
+          hostPath:
+            path: /usr/lib
+            type: Directory
+        {{- end }}
         {{- if .Values.dp.hookInstaller.enabled }}
         - name: host-vgpu-hook
           hostPath:

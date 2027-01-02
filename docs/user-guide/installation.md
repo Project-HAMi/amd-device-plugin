@@ -23,6 +23,15 @@ The chart creates the DaemonSet, the ServiceAccount and RBAC the plugin needs to
 
 The chart and the image have to come from the same commit or release. The image tag defaults to the chart `appVersion`, which is a published release; a chart from `main` passes flags that a published image does not know, and its Pod stops with a usage message. To run `main`, build the image from the same checkout and set `dp.image.repository` and `dp.image.tag`. Checked on the MI325X host: the published 0.0.2 and 0.0.3 images work with their own charts, with a GPU Pod kept running through upgrade and rollback.
 
+### WSL
+
+On WSL 2 and Hyper-V GPU-PV, the plugin detects AMD GPUs through `/dev/dxg`. Workloads need a DXG-compatible ROCm runtime.
+
+On DXG, `amd.com/gpumem` relies on the HIP hook (`libamvgpu.so`). The kernel dmem cap is unavailable. HAMi accounts for CUs, but the runtime may ignore `HSA_CU_MASK`. For concurrent slices, request a share of the cores with `amd.com/gpucores` as well as memory.
+
+- Pass `--set dp.dxg.enabled=true` to Helm to mount the host's `/usr/lib` read-only at `/opt/dxcore`. DXCore must be in `/usr/lib/wsl/lib` or `/usr/lib`.
+- For GPUs missing from ROCDXG 1.2.2, mount a [supplemental device ID file](https://github.com/ROCm/librocdxg/blob/v1.2.2/data/dids.conf) at `/opt/rocm-7.2.4/share/rocdxg/dids.conf` in the device plugin container.
+
 ### Nodes that use the AMD DRA driver
 
 A node labelled `hami.io/amd-mode=dra` runs the AMD DRA driver ([amd-dra-driver](https://github.com/Project-HAMi/amd-dra-driver), installed by HAMi-DRA with `drivers.amd.enabled`) instead of this plugin. The chart's default `affinity` keeps the device plugin and monitor off such nodes: both would hand out the same GPU, and the HAMi scheduler does not see DRA claims. Set `affinity` to another value only if no node runs the DRA driver.
@@ -49,6 +58,8 @@ kubectl get node <node> -o jsonpath='{.metadata.annotations.hami\.io/node-amd-re
   ```bash
   kubectl apply -f k8s-ds-amdgpu-labeller.yaml
   ```
+
+  The optional labeller only labels native KFD GPUs. HAMi schedules DXG workloads through the device plugin without node labels.
 
 ## Troubleshooting
 

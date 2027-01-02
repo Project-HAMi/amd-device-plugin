@@ -40,8 +40,13 @@ WORKDIR /go/src/github.com/Project-HAMi/amd-device-plugin/cmd/k8s-device-plugin
 RUN go install \
     -ldflags="-X main.gitDescribe=$(git -C /go/src/github.com/Project-HAMi/amd-device-plugin/ describe --always --long --dirty 2>/dev/null || echo unknown)"
 RUN CGO_ENABLED=0 go install ../k8s-vgpu-monitor
+COPY --from=amdsmi-sdk /opt/rocm/include/hsakmt/ /usr/local/include/
+ADD --checksum=sha256:28ded1254811192ebace1f76c0227580184af7b27ab2475fb9728295a702d541 https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb /tmp/rocdxg.deb
+RUN ar p /tmp/rocdxg.deb data.tar.gz | tar -xz -C /tmp ./opt/rocm && \
+    CGO_LDFLAGS=-L/tmp/opt/rocm/lib go build -ldflags="-s -w" -o /tmp/opt/rocm/bin/dxg-info ../../internal/pkg/amdgpu/dxg_query.go
 
 FROM rocm-runtime
+COPY --from=builder /tmp/opt/rocm/ /opt/rocm-7.2.4/
 LABEL \
     org.opencontainers.image.source="https://github.com/Project-HAMi/amd-device-plugin" \
     org.opencontainers.image.authors="Project-HAMi maintainers" \

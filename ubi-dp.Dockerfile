@@ -14,6 +14,13 @@
 # AMD SMI 27 (ROCm 10.0), the same library as the main image; see Dockerfile.
 FROM ghcr.io/project-hami/amd-dra-driver:0.5.0@sha256:dc0af3c28cd9e6a6ef50459f57076325b5bce916d551f444e60f9a15b35f9ad4 AS amdsmi-lib
 
+FROM rocm/dev-ubuntu-22.04:7.2.4@sha256:a50a8547101ac9e7c35848ff609a56335214b789b468c9eb05dcd006a4a38c25 AS hami-core
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    cmake build-essential \
+    && rm -rf /var/lib/apt/lists/*
+COPY amd-hami-core/ /build/amd-hami-core/
+RUN cd /build/amd-hami-core && make -f Makefile.hip clean all
+
 FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:1e9f0ed9fceafb40878bc1705ff124aa150e3fed873f18c42cdc2dded319e0a8 AS builder
 USER root
 RUN dnf install -y 'dnf-command(config-manager)' && \
@@ -39,14 +46,13 @@ ADD . /go/src/github.com/Project-HAMi/amd-device-plugin
 WORKDIR /go/src/github.com/Project-HAMi/amd-device-plugin/cmd/k8s-device-plugin
 RUN go install \
     -ldflags="-X main.gitDescribe=$(git -C /go/src/github.com/Project-HAMi/amd-device-plugin/ describe --always --long --dirty)"
-
-FROM rocm/dev-ubuntu-22.04:7.2.4@sha256:a50a8547101ac9e7c35848ff609a56335214b789b468c9eb05dcd006a4a38c25 AS hami-core
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    cmake build-essential \
-    && rm -rf /var/lib/apt/lists/*
-COPY amd-hami-core/ /build/amd-hami-core/
-RUN cd /build/amd-hami-core && make -f Makefile.hip clean all
-
+# ROCDXG needs GLIBCXX_3.4.30, newer than UBI 9 provides.
+COPY --from=hami-core /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /tmp/opt/rocm/lib/
+COPY --from=hami-core /opt/rocm/include/hsakmt/ /usr/local/include/
+ADD --checksum=sha256:28ded1254811192ebace1f76c0227580184af7b27ab2475fb9728295a702d541 https://github.com/ROCm/librocdxg/releases/download/v1.2.2/rocdxg-roct_1.2.2_amd64.deb /tmp/rocdxg.deb
+RUN ar p /tmp/rocdxg.deb data.tar.gz | tar -xz -C /tmp ./opt/rocm && \
+    CGO_LDFLAGS="-L/tmp/opt/rocm/lib -Wl,-rpath-link,/tmp/opt/rocm/lib" \
+        go build -ldflags="-s -w" -o /tmp/opt/rocm/bin/dxg-info ../../internal/pkg/amdgpu/dxg_query.go
 
 FROM registry.access.redhat.com/ubi9/ubi-init:9.9@sha256:369b1cbb5a2aa6915d1378db9a27cf57a4899287feff21e0e2ea5a928c6fe802
 LABEL \
@@ -70,6 +76,7 @@ RUN ln -s libamd_smi.so.27.0.0 /opt/rocm/lib/libamd_smi.so.27
 ENV LD_LIBRARY_PATH=/opt/rocm/lib
 ADD ./LICENSE /licenses/LICENSE
 RUN mkdir -p /opt/hami/bin /opt/hami/lib/amd
+COPY --from=builder /tmp/opt/rocm/ /opt/rocm-7.2.4/
 WORKDIR /root/
 COPY --from=builder /go/bin/k8s-device-plugin .
 COPY --from=hami-core /build/amd-hami-core/build-hip/libamvgpu.so /opt/hami/lib/amd/libamvgpu.so

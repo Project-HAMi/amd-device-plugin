@@ -15,7 +15,7 @@ type cdiDeviceNode struct {
 }
 
 type cdiEdits struct {
-	DeviceNodes []cdiDeviceNode `json:"deviceNodes"`
+	DeviceNodes []cdiDeviceNode `json:"deviceNodes,omitempty"`
 }
 
 type cdiDevice struct {
@@ -38,13 +38,19 @@ func cdiDeviceName(card int) string {
 // writeCDISpec writes a CDI spec with one device per GPU, named after its DRM
 // card, plus /dev/kfd shared by all of them. The runtime resolves the device
 // numbers from the host nodes.
+// When DXG is present, only DRM cards share /dev/kfd. DXG gets its own entry.
 func writeCDISpec(dir string, gpus map[string]map[string]interface{}) error {
 	spec := cdiSpec{
 		Version:        "0.6.0",
 		Kind:           cdiKind,
 		ContainerEdits: cdiEdits{DeviceNodes: []cdiDeviceNode{{Path: "/dev/kfd"}}},
 	}
+	var hasDXG bool
 	for id, g := range gpus {
+		if g["dxg"] != nil {
+			hasDXG = true
+			continue
+		}
 		card, cok := g["card"].(int)
 		renderD, rok := g["renderD"].(int)
 		if !cok || !rok {
@@ -56,6 +62,17 @@ func writeCDISpec(dir string, gpus map[string]map[string]interface{}) error {
 				{Path: fmt.Sprintf("/dev/dri/card%d", card)},
 				{Path: fmt.Sprintf("/dev/dri/renderD%d", renderD)},
 			}},
+		})
+	}
+	if hasDXG {
+		// Scope /dev/kfd to native GPUs before adding the WSL device.
+		for i := range spec.Devices {
+			edits := &spec.Devices[i].ContainerEdits
+			edits.DeviceNodes = append(edits.DeviceNodes, spec.ContainerEdits.DeviceNodes...)
+		}
+		spec.ContainerEdits = cdiEdits{}
+		spec.Devices = append(spec.Devices, cdiDevice{
+			Name: "dxg", ContainerEdits: cdiEdits{DeviceNodes: []cdiDeviceNode{{Path: "/dev/dxg"}}},
 		})
 	}
 	b, err := json.MarshalIndent(spec, "", "  ")

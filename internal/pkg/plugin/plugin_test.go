@@ -234,12 +234,42 @@ func TestMarkNonFunctional(t *testing.T) {
 	}
 }
 
+func TestDXGScheduling(t *testing.T) {
+	defer func(n int) { splitCount = n }(splitCount)
+	splitCount = 0
+	dir := t.TempDir()
+	gpu := map[string]interface{}{"nodeId": -1}
+	p := &AMDGPUPlugin{AMDGPUs: map[string]map[string]interface{}{amdgpu.DXGBDF: gpu}, sortedBDFs: []string{amdgpu.DXGBDF}}
+	for _, tc := range []struct {
+		gfx, queues int64
+		slots, unit int
+	}{
+		{0, 0, 10, 1}, {100300, 0, 10, 2}, {110000, 8, 10, 2}, {120000, 4, 2, 2},
+	} {
+		gpu["dxg"] = amdgpu.DXGInfo{GFXVersion: tc.gfx, ComputeQueues: tc.queues}
+		info := deviceCustomInfo(amdgpu.DXGBDF, dir, gpu)
+		if info["cuPerWGP"] != tc.unit || p.cuMaskUnit(amdgpu.DXGBDF+"#0", dir) != tc.unit {
+			t.Errorf("gfx %d: inconsistent WGP size: %v", tc.gfx, info)
+		}
+		if q, ok := info["computeQueues"]; ok != (tc.queues > 0) || (ok && q != tc.queues) {
+			t.Errorf("gfx %d: unexpected queues: %v", tc.gfx, info)
+		}
+		if len(p.kubeletIDs(amdgpu.DXGBDF, gpu)) != tc.slots || p.gpuIndexOfSlot(tc.slots-1) != 0 || p.gpuIndexOfSlot(tc.slots) != -1 {
+			t.Errorf("gfx %d: expected %d slots", tc.gfx, tc.slots)
+		}
+	}
+	splitCount = 4
+	if got := splitCountFor(dir, gpu); got != 4 {
+		t.Errorf("explicit split count = %d, want 4", got)
+	}
+}
+
 func TestComputeQueues(t *testing.T) {
 	dir := "../../../testdata/topo-mi300-cpx/topology/nodes"
-	if q, ok := computeQueues(dir, 32); !ok || q != 24 {
+	if q, ok := computeQueues(dir, map[string]interface{}{"nodeId": 32}); !ok || q != 24 {
 		t.Errorf("computeQueues(node 32) = %d, %v; want 24, true", q, ok)
 	}
-	if _, ok := computeQueues(dir, 9999); ok {
+	if _, ok := computeQueues(dir, map[string]interface{}{"nodeId": 9999}); ok {
 		t.Error("missing node should not report compute queues")
 	}
 }
@@ -259,12 +289,12 @@ func TestListerSplitCount(t *testing.T) {
 	}
 	(&AMDGPULister{}).NewPlugin("gpu")
 	for node, want := range map[int]int{1: 2, 2: 10, 3: 10, 9: 10} {
-		if got := splitCountFor(dir, node); got != want {
+		if got := splitCountFor(dir, map[string]interface{}{"nodeId": node}); got != want {
 			t.Errorf("default split count on node %d = %d, want %d", node, got, want)
 		}
 	}
 	(&AMDGPULister{SplitCount: 4}).NewPlugin("gpu")
-	if got := splitCountFor(dir, 1); got != 4 {
+	if got := splitCountFor(dir, map[string]interface{}{"nodeId": 1}); got != 4 {
 		t.Errorf("explicit split count on gfx12 = %d, want 4", got)
 	}
 }
@@ -360,6 +390,41 @@ func TestAllocateWithoutHAMiTrackedPod(t *testing.T) {
 	}
 	if got := resp.ContainerResponses[0].Envs["ROCR_VISIBLE_DEVICES"]; got != "GPU-1" {
 		t.Errorf("ROCR_VISIBLE_DEVICES = %q, want GPU-1", got)
+	}
+
+	// A second container can use DXG without sharing device nodes with KFD.
+	p.AMDGPUs[amdgpu.DXGBDF] = map[string]interface{}{"dxg": amdgpu.DXGInfo{}}
+	p.amdSMIUUIDToTopology[amdgpu.DXGUUID] = amdgpu.DXGBDF
+	p.deviceCache = append(p.deviceCache, &utils.DeviceInfo{ID: amdgpu.DXGUUID, Devcore: 8})
+	for _, dir := range []string{"", t.TempDir()} {
+		p.cdiSpecDir = dir
+		resp, err := p.Allocate(context.Background(), &pluginapi.AllocateRequest{
+			ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+				{DevicesIds: []string{"uuid-a"}}, {DevicesIds: []string{amdgpu.DXGUUID}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kfd, dxg := resp.ContainerResponses[0], resp.ContainerResponses[1]
+		if kfd.Envs["ROCR_VISIBLE_DEVICES"] != "GPU-1" || kfd.Envs["HSA_ENABLE_DXG_DETECTION"] != "" || len(kfd.Mounts) != 0 ||
+			dxg.Envs["ROCR_VISIBLE_DEVICES"] != "0" || dxg.Envs["HSA_ENABLE_DXG_DETECTION"] != "1" || len(dxg.Mounts) != 3 {
+			t.Fatalf("driver settings leaked between containers: %v", resp)
+		}
+		if dir == "" {
+			if len(kfd.Devices) != 3 || kfd.Devices[0].HostPath != "/dev/kfd" || len(dxg.Devices) != 1 || dxg.Devices[0].HostPath != "/dev/dxg" {
+				t.Fatalf("wrong device nodes: %v", resp)
+			}
+		} else if len(kfd.Devices)+len(dxg.Devices) != 0 || len(kfd.CdiDevices) != 1 || len(dxg.CdiDevices) != 1 ||
+			kfd.CdiDevices[0].Name != cdiDeviceName(1) || dxg.CdiDevices[0].Name != cdiKind+"=dxg" {
+			t.Fatalf("wrong CDI devices: %v", resp)
+		}
+	}
+	_, err = p.Allocate(context.Background(), &pluginapi.AllocateRequest{
+		ContainerRequests: []*pluginapi.ContainerAllocateRequest{{DevicesIds: []string{"uuid-a", amdgpu.DXGUUID}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "only GPU") {
+		t.Fatalf("mixed container: %v", err)
 	}
 }
 
@@ -1339,11 +1404,11 @@ func TestDeviceCustomInfo(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rdna := deviceCustomInfo("0000:08:00.0", dir, 1)
+	rdna := deviceCustomInfo("0000:08:00.0", dir, map[string]interface{}{"nodeId": 1})
 	if rdna["cuPerWGP"] != 2 || rdna["computeQueues"] != int64(4) || rdna["pciBDF"] != "0000:08:00.0" {
 		t.Errorf("RDNA custominfo = %v", rdna)
 	}
-	if cdna := deviceCustomInfo("0000:0A:00.0", dir, 2); cdna["cuPerWGP"] != 1 || cdna["pciBDF"] != "0000:0a:00.0" {
+	if cdna := deviceCustomInfo("0000:0A:00.0", dir, map[string]interface{}{"nodeId": 2}); cdna["cuPerWGP"] != 1 || cdna["pciBDF"] != "0000:0a:00.0" {
 		t.Errorf("CDNA custominfo = %v", cdna)
 	}
 }
