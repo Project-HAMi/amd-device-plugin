@@ -58,7 +58,7 @@ Extras: Events `AMDGPUUnhealthy`, `AMDGPUMissing`, `AMDGPURecovered`, `AMDGPUMod
 ## 5. amd-hami-core and `libamvgpu.so`
 
 - An `LD_AUDIT` library (`src/hip/libamvgpu_audit.c`). It wraps the HIP allocation calls (`hipMalloc`, `hipMallocAsync`, `hipMalloc3D`, arrays, pools, VMM and more) and returns out-of-memory past the limit. `hipMemGetInfo` and device properties report the limit as the total.
-- Accounting is shared between processes through an mmap'd file (`/tmp/hipdevshr.cache`); a reservation is made before the real allocation, so concurrent allocations cannot all pass.
+- Accounting is shared between processes through an mmap'd file (`/tmp/hipdevshr-<pod uid>-<container>.cache`); a reservation is made before the real allocation, so concurrent allocations cannot all pass.
 - It does not mask CUs. It pins `HSA_CU_MASK`, `AMD_TASK_PRIORITY` and `HIP_OVERSUBSCRIBE` to the pod-spec values (read from `/proc/1/environ`), so a process cannot widen its slice with `setenv`.
 - Variables: `LD_AUDIT`, `HIP_DEVICE_MEMORY_LIMIT_<i>` (for example `4096m`), `HIP_OVERSUBSCRIBE`, `AMD_TASK_PRIORITY` (0 high class, higher is low; set by the user), `LIBHIP_LOG_LEVEL` (1 to 4), `HIP_DEVICE_MEMORY_SHARED_CACHE`, `ACTIVE_OOM_KILLER`.
 - Limits: a process that loses `LD_AUDIT` (for example `env -i`), static binaries and musl images run without the hook (the dmem cap still holds, but `hipMallocAsync` above it aborts the process). The build baseline is glibc 2.34. `hipMallocMipmappedArray` is not intercepted. At most 64 devices and 1024 processes per container.
