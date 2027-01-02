@@ -521,6 +521,30 @@ func TestDiscoverGPUsResetsPerGPU(t *testing.T) {
 	}
 }
 
+// A partition is a platform device without a vendor file.
+func TestIsAMDGPU(t *testing.T) {
+	root := t.TempDir()
+	for card, file := range map[string][2]string{
+		"card0": {"vendor", "0x1002\n"},
+		"card1": {"modalias", "platform:amdgpu_xcp_1\n"},
+		"card2": {"vendor", "0x10de\n"},
+		"card3": {"modalias", "platform:simple-framebuffer\n"},
+	} {
+		dir := filepath.Join(root, "class/drm", card, "device")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, file[0]), []byte(file[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for card, want := range map[string]bool{"card0": true, "card1": true, "card2": false, "card3": false, "card4": false} {
+		if got := isAMDGPU(root, card); got != want {
+			t.Errorf("isAMDGPU(%s) = %v, want %v", card, got, want)
+		}
+	}
+}
+
 func TestNewDeviceCapacityRejectsZeroCUs(t *testing.T) {
 	if _, err := newDeviceCapacity("card0", 16<<30, 0); err == nil {
 		t.Error("0 CUs: want an error")
