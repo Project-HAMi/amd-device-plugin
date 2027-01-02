@@ -369,17 +369,17 @@ func discoverGPUs(sysRoot string, renderDevIds map[int]string, renderNodeIds map
 		// take the partition types from the real GPU or another partition with the same devID
 		computePartitionType, memoryPartitionType := "", ""
 		partitionFixed := false
-		numaNode := -1
+		numaNode, found := -1, false // -1 is also what a GPU without a NUMA node reports
 		for _, device := range devices {
 			if device["devID"] == devID && device["computePartitionType"].(string) != "" && device["memoryPartitionType"].(string) != "" {
 				computePartitionType = device["computePartitionType"].(string)
 				memoryPartitionType = device["memoryPartitionType"].(string)
 				partitionFixed, _ = device["computePartitionFixed"].(bool)
-				numaNode = device["numaNode"].(int)
+				numaNode, found = device["numaNode"].(int), true
 				break
 			}
 		}
-		if numaNode == -1 {
+		if !found {
 			continue
 		}
 		devices[filepath.Base(path)] = map[string]interface{}{"card": card, "renderD": renderD, "devID": devID, "computePartitionType": computePartitionType, "computePartitionFixed": partitionFixed, "memoryPartitionType": memoryPartitionType, "numaNode": numaNode, "nodeId": renderNodeIds[renderD]}
@@ -446,19 +446,21 @@ func fileExists(path string) bool {
 
 // AMDGPU check if a particular card is an AMD GPU by checking the device's vendor ID
 func AMDGPU(cardName string) bool {
-	sysfsVendorPath := "/sys/class/drm/" + cardName + "/device/vendor"
-	b, err := os.ReadFile(sysfsVendorPath)
-	if err == nil {
-		vid := strings.TrimSpace(string(b))
+	return isAMDGPU("/sys", cardName)
+}
 
-		// AMD vendor ID is 0x1002
-		if vid == "0x1002" {
-			return true
-		}
-	} else {
-		glog.Errorf("Error opening %s: %s", sysfsVendorPath, err)
+func isAMDGPU(sysRoot, cardName string) bool {
+	device := filepath.Join(sysRoot, "class/drm", cardName, "device")
+	// A partition is a platform device, which has no vendor file.
+	if b, err := os.ReadFile(filepath.Join(device, "modalias")); err == nil && strings.HasPrefix(string(b), "platform:amdgpu_xcp") {
+		return true
 	}
-	return false
+	b, err := os.ReadFile(filepath.Join(device, "vendor"))
+	if err != nil {
+		glog.Errorf("Error reading the vendor of %s: %s", cardName, err)
+		return false
+	}
+	return strings.TrimSpace(string(b)) == "0x1002" // AMD
 }
 
 func openAMDGPU(cardName string) (C.amdgpu_device_handle, error) {

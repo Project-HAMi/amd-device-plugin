@@ -510,6 +510,39 @@ func TestDiscoverGPUsResetsPerGPU(t *testing.T) {
 	if d := devs["amdgpu_xcp_2"]; d["devID"] != "0000:03:00:0" || d["nodeId"] != 2 || d["card"] != 0 {
 		t.Errorf("partition: %v", d)
 	}
+
+	// The partitions of a GPU without a NUMA node stay
+	if err := os.WriteFile(filepath.Join(root, pci, "0000:03:00.0", "numa_node"), []byte("-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devs = discoverGPUs(root, map[int]string{128: "0000:03:00:0", 129: "0000:03:00:0"}, map[int]int{128: 1, 129: 2})
+	if d := devs["amdgpu_xcp_2"]; d == nil || d["numaNode"] != -1 {
+		t.Errorf("partition of a GPU without a NUMA node: %v", d)
+	}
+}
+
+// A partition is a platform device without a vendor file.
+func TestIsAMDGPU(t *testing.T) {
+	root := t.TempDir()
+	for card, file := range map[string][2]string{
+		"card0": {"vendor", "0x1002\n"},
+		"card1": {"modalias", "platform:amdgpu_xcp_1\n"},
+		"card2": {"vendor", "0x10de\n"},
+		"card3": {"modalias", "platform:simple-framebuffer\n"},
+	} {
+		dir := filepath.Join(root, "class/drm", card, "device")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, file[0]), []byte(file[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for card, want := range map[string]bool{"card0": true, "card1": true, "card2": false, "card3": false, "card4": false} {
+		if got := isAMDGPU(root, card); got != want {
+			t.Errorf("isAMDGPU(%s) = %v, want %v", card, got, want)
+		}
+	}
 }
 
 func TestNewDeviceCapacityRejectsZeroCUs(t *testing.T) {
